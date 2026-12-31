@@ -1,0 +1,384 @@
+namespace veil
+
+pub const DEFAULT_TIMEOUT_NS: u64 = 15000000000u64 // 15 seconds
+
+pub fn mono_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn wall_unix_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000i64
+}
+
+pub fn wall_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1000000i64).cast_unsigned() }
+}
+
+pub fn random_seed32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    try { signet_sys.random_bytes32()? } catch {
+        _ => fail Error.io("os csprng failed"),
+    }
+}
+
+/// Loads the host operating system's root CA store (`std.sys.TlsRoots`) into a pure-Blood `veil.pki.TrustStore`.
+pub fn load_system_roots() -> veil.pki.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    let src = try { std.sys.TlsRoots.system_roots()? } catch {
+        _ => fail Error.io("failed to load system tls roots"),
+    }
+    let store = veil.pki.TrustStore.new()
+    match src {
+        .Pem { bytes } => {
+            let _ = try { store.add_pem_bundle(bytes.view_of())? } catch {
+                e => fail Error.from_pki(e),
+            }
+        },
+        .Der { certs, ca_only: _, denied: _ } => {
+            for i in 0u64..certs.len() {
+                // Skip individual malformed legacy system root entries while retaining valid roots.
+                let _ = try {
+                    store.add_der(certs[i].view_of())?
+                    true
+                } catch {
+                    veil.pki.Error.UnsupportedSignatureAlgorithm => false,
+                    veil.pki.Error.WeakRsaModulus => false,
+                    veil.pki.Error.UnsupportedVersion => false,
+                    veil.pki.Error.MalformedDer => false,
+                    veil.pki.Error.UnknownCriticalExtension => false,
+                    e => fail Error.from_pki(e),
+                }
+            }
+        },
+    }
+    store
+}
+
+priv fn strip_ipv6_brackets(host: str) -> str {
+    if host.len() >= 2u64 && host.byte(0) == 0x5bu8 && host.byte(host.len() - 1u64) == 0x5du8 {
+        let raw = std.bytes.of_str(host)
+        let view = raw.view_of()
+        return try { std.bytes.to_str(view[1u64..(host.len() - 1u64)])?.clone() } catch {
+            std.Malformed { at: _ } => host.clone(),
+        }
+    }
+    host.clone()
+}
+
+/// Resolves `host:port` (IPv4 literal, bracketed/raw IPv6 literal, `localhost`, or DNS hostname) into candidate `SocketAddr`s.
+pub fn resolve_host_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let clean = strip_ipv6_brackets(host)
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(clean, port)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if direct is .Some(addr) {
+        return [addr].to_vec()
+    }
+    if veil.http.ascii_eq_ignore_case_str(clean, "localhost") {
+        return [std.sys.SocketAddr.localhost(port)].to_vec()
+    }
+    let resolved = try { std.sys.Dns.resolve(clean)? } catch {
+        _ => fail Error.dns(host),
+    }
+    let addrs = try { std.sys.SocketAddr.from_dns(resolved, port)? } catch {
+        std.Malformed { at: _ } => fail Error.dns(host),
+    }
+    if addrs.len() == 0u64 {
+        fail Error.dns(host)
+    }
+    addrs
+}
+
+priv fn ns_to_timespec(ns: u64) -> std.os.Timespec {
+    let sec = (ns / 1000000000u64).cast_signed()
+    let nsec = (ns % 1000000000u64).cast_signed()
+    std.os.Timespec { sec, nsec }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Non-blocking `Poll`-driven TCP socket (`kqueue` on Darwin, `epoll` on Linux).
+/// Structured behind a narrow driver boundary so `io_uring` can replace readiness polling without protocol changes.
+priv const POLL_TOKEN_TCP: u64 = 1u64
+priv const POLL_TOKEN_UDP: u64 = 2u64
+pub const TCP_SCRATCH_BYTES: u64 = 16384u64
+pub const UDP_SCRATCH_BYTES: u64 = 2048u64
+
+pub struct TcpChannel {
+    raw_fd: i32
+    poller: std.sys.Poller
+    rx_scratch: std.bytes.Bytes
+    open: bool
+}
+
+priv fn TcpChannel.adopt_fd(move fd: std.os.Fd) -> TcpChannel needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let nb_err: Option<Error> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Some(Error.io("failed to set nonblocking tcp socket")),
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    if nb_err is .Some(e) {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        fail e
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            let f = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move f)
+            fail Error.io("failed to open poller")
+        },
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: POLL_TOKEN_TCP }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poller) ?? ()
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        fail Error.io("failed to register tcp socket in poller")
+    }
+    TcpChannel {
+        raw_fd,
+        poller: move poller,
+        rx_scratch: std.bytes.Bytes.with_capacity(TCP_SCRATCH_BYTES),
+        open: true,
+    }
+}
+
+pub fn TcpChannel.connect_addrs(addrs: [std.sys.SocketAddr], timeout_ns: u64) -> TcpChannel needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if addrs.len() == 0u64 {
+        fail Error.io("no socket address")
+    }
+    let ts = Option.Some(ns_to_timespec(timeout_ns))
+    let connected_raw: Option<i32> = .None
+    for i in 0u64..addrs.len() {
+        let attempt: Option<i32> = try {
+            let f = std.sys.Net.connect(addrs[i], ts)?
+            .Some(std.os.into_raw(move f))
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        if attempt is .Some(r) {
+            connected_raw = .Some(r)
+            break
+        }
+    }
+    let .Some(raw_connected) = connected_raw else {
+        fail Error.io("tcp connect failed")
+    }
+    TcpChannel.adopt_fd(std.os.from_raw(raw_connected))?
+}
+
+pub fn TcpChannel.from_accepted(move fd: std.os.Fd) -> TcpChannel needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    TcpChannel.adopt_fd(move fd)?
+}
+
+pub fn TcpChannel.send_all(mut ch: TcpChannel, data: [u8], deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !ch.open { fail Error.io("tcp channel closed") }
+    if data.len() == 0u64 { return }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0u64..data.len() { tx.push_byte(data[i]) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let offset = 0u64
+    loop {
+        if offset >= data.len() { break }
+        let f = std.os.from_raw(ch.raw_fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, offset)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                offset += n
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    fail Error.io("tcp send failed")
+                }
+                let now = mono_now_ns()
+                if now >= deadline_ns { fail Error.timeout() }
+                std.sys.Poll.modify(mut ch.poller, ch.raw_fd, std.sys.Token { raw: POLL_TOKEN_TCP }, std.sys.Interest.of(.Writable)) ?? ()
+                let _ = try { std.sys.Poll.wait(mut ch.poller, mut events, .Some(deadline_ns - now))? } catch {
+                    std.sys.IoError { kind: _, path: _ } => fail Error.io("poll wait failed"),
+                }
+                std.sys.Poll.modify(mut ch.poller, ch.raw_fd, std.sys.Token { raw: POLL_TOKEN_TCP }, std.sys.Interest.of(.Readable)) ?? ()
+            },
+        }
+    }
+}
+
+/// Reads available bytes once (blocking in `Poll.wait` up to `deadline_ns` if currently empty). Returns `0` bytes on clean EOF.
+pub fn TcpChannel.recv_chunk(mut ch: TcpChannel, mut out: Vec<u8>, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !ch.open { return 0u64 }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        ch.rx_scratch.consume(ch.rx_scratch.len())
+        let f = std.os.from_raw(ch.raw_fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut ch.rx_scratch, TCP_SCRATCH_BYTES)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { return 0u64 }
+                let view = ch.rx_scratch.view_of()
+                for i in 0u64..view.len() { out.push(view[i]) }
+                return view.len()
+            },
+            .Err(err) => {
+                if !is_would_block(err) { fail Error.io("tcp recv failed") }
+                let now = mono_now_ns()
+                if now >= deadline_ns { fail Error.timeout() }
+                let got = try { std.sys.Poll.wait(mut ch.poller, mut events, .Some(deadline_ns - now))? } catch {
+                    std.sys.IoError { kind: _, path: _ } => fail Error.io("poll wait failed"),
+                }
+                if got == 0u64 && mono_now_ns() >= deadline_ns {
+                    fail Error.timeout()
+                }
+            },
+        }
+    }
+}
+
+pub fn TcpChannel.close(mut ch: TcpChannel) needs { std.sys.Net, std.sys.Poll } {
+    if !ch.open { return }
+    ch.open = false
+    std.sys.Poll.deregister(mut ch.poller, ch.raw_fd) ?? ()
+    std.sys.Poll.close(mut ch.poller) ?? ()
+    let f = std.os.from_raw(ch.raw_fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Non-blocking `Poll`-driven UDP datagram channel for QUIC v1 / HTTP/3.
+pub struct UdpChannel {
+    raw_fd: i32
+    peer: std.sys.SocketAddr
+    poller: std.sys.Poller
+    rx_scratch: std.bytes.Bytes
+    open: bool
+}
+
+pub fn UdpChannel.bind_for_peer(peer: std.sys.SocketAddr) -> UdpChannel needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let bind_addr = if peer.is_v6() {
+        std.sys.SocketAddr.unspecified_v6(0u16)
+    } else {
+        std.sys.SocketAddr.unspecified(0u16)
+    }
+    let fd = try { std.sys.bind_udp(bind_addr)? } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Error.io("udp bind failed"),
+    }
+    let nb_err: Option<Error> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Some(Error.io("udp set_nonblocking failed")),
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    if nb_err is .Some(e) {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        fail e
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            let f = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move f)
+            fail Error.io("failed to open udp poller")
+        },
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: POLL_TOKEN_UDP }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poller) ?? ()
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        fail Error.io("failed to register udp socket")
+    }
+    UdpChannel {
+        raw_fd,
+        peer,
+        poller: move poller,
+        rx_scratch: std.bytes.Bytes.with_capacity(UDP_SCRATCH_BYTES),
+        open: true,
+    }
+}
+
+pub fn UdpChannel.send_datagram(mut u: UdpChannel, dgram: [u8]) -> () needs { std.sys.Net } fails { Error } {
+    if !u.open { fail Error.io("udp channel closed") }
+    let f = std.os.from_raw(u.raw_fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.send_to(f, u.peer, dgram)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(_) => {},
+        .Err(err) => if !is_would_block(err) { fail Error.io("udp send_to failed") },
+    }
+}
+
+/// Attempts a non-blocking UDP `recv_from`; returns `.None` on `EAGAIN`.
+pub fn UdpChannel.try_recv_datagram(mut u: UdpChannel) -> Option<Vec<u8>> needs { std.sys.Net } fails { Error } {
+    if !u.open { return .None }
+    u.rx_scratch.consume(u.rx_scratch.len())
+    let f = std.os.from_raw(u.raw_fd)
+    let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_from(f, mut u.rx_scratch, 2048u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(info) => {
+            let view = u.rx_scratch.view_of()
+            let n = if info.len <= view.len() { info.len } else { view.len() }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n { out.push(view[i]) }
+            .Some(move out)
+        },
+        .Err(err) => {
+            if is_would_block(err) { .None } else { fail Error.io("udp recv_from failed") }
+        },
+    }
+}
+
+pub fn UdpChannel.wait_readable(mut u: UdpChannel, wait_ns: u64) -> () needs { std.sys.Poll } fails { Error } {
+    if !u.open { return }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let _ = try { std.sys.Poll.wait(mut u.poller, mut events, .Some(wait_ns))? } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Error.io("udp poll wait failed"),
+    }
+}
+
+pub fn UdpChannel.close(mut u: UdpChannel) needs { std.sys.Net, std.sys.Poll } {
+    if !u.open { return }
+    u.open = false
+    std.sys.Poll.deregister(mut u.poller, u.raw_fd) ?? ()
+    std.sys.Poll.close(mut u.poller) ?? ()
+    let f = std.os.from_raw(u.raw_fd)
+    std.sys.Net.close_quiet(move f)
+}

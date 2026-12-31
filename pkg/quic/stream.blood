@@ -1,0 +1,338 @@
+namespace veil.quic
+
+// Sparse pages retain delivered bytes so late retransmissions have the same overlap checks.
+priv struct StreamPage {
+    bytes: [u8; 64]
+    present: u64
+}
+
+pub struct Reassembler {
+    slots: Map<u64, u64>
+    pages: Vec<StreamPage>
+    contiguous: u64
+    consumed: u64
+    highest: u64
+    final_size: Option<u64>
+}
+
+pub fn Reassembler.new() -> Reassembler {
+    Reassembler {
+        slots: Map.new(),
+        pages: Vec.new(),
+        contiguous: 0u64,
+        consumed: 0u64,
+        highest: 0u64,
+        final_size: .None,
+    }
+}
+
+pub fn Reassembler.push(mut r: Reassembler, offset: u64, data: [u8], fin: bool) -> () fails { Error } {
+    if offset > VARINT_MAX || data.len() > VARINT_MAX - offset {
+        fail Error.Transport { kind: .FrameEncodingError }
+    }
+    let end = offset + data.len()
+    if r.final_size is .Some(size) {
+        if end > size || (fin && end != size) {
+            fail Error.Transport { kind: .FinalSizeError }
+        }
+    }
+    if fin && end < r.highest {
+        fail Error.Transport { kind: .FinalSizeError }
+    }
+    for i in 0u64..data.len() {
+        let pos = offset + i
+        if r.slots.lookup(pos >> 6) is .Some(idx) {
+            let bit = pos & 63u64
+            if (r.pages[idx].present & (1u64 << bit)) != 0u64 && r.pages[idx].bytes[bit] != data[i] {
+                fail Error.StreamOverlapConflict
+            }
+        }
+    }
+    for i in 0u64..data.len() {
+        let pos = offset + i
+        let page = pos >> 6
+        let idx = match r.slots.lookup(page) {
+            .Some(k) => k,
+            .None => {
+                let k = r.pages.len()
+                r.slots.insert(page, k)
+                r.pages.push(StreamPage { bytes: [0u8; 64], present: 0u64 })
+                k
+            },
+        }
+        let bit = pos & 63u64
+        r.pages[idx].bytes[bit] = data[i]
+        r.pages[idx].present |= 1u64 << bit
+    }
+    if fin {
+        r.final_size = .Some(end)
+    }
+    if end > r.highest {
+        r.highest = end
+    }
+    if offset <= r.contiguous && end >= r.contiguous {
+        r.contiguous = end
+        loop {
+            let .Some(idx) = r.slots.lookup(r.contiguous >> 6) else {
+                break
+            }
+            if (r.pages[idx].present & (1u64 << (r.contiguous & 63u64))) == 0u64 {
+                break
+            }
+            r.contiguous += 1u64
+        }
+    }
+}
+
+pub fn Reassembler.contiguous_offset(r: Reassembler) -> u64 {
+    r.contiguous
+}
+
+pub fn Reassembler.is_finished(r: Reassembler) -> bool {
+    r.final_size == Option.Some(r.consumed)
+}
+
+pub fn Reassembler.read_available(mut r: Reassembler, max_bytes: u64) -> (Vec<u8>, bool) {
+    let n = std.num.min(max_bytes, r.contiguous - r.consumed)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let end = r.consumed + n
+    loop {
+        if r.consumed == end {
+            break
+        }
+        let idx = r.slots.lookup(r.consumed >> 6) ?? 0u64
+        let start = r.consumed & 63u64
+        let take = std.num.min(64u64 - start, end - r.consumed)
+        out.push_bytes(r.pages[idx].bytes[start..(start + take)])
+        r.consumed += take
+    }
+    (out, r.is_finished())
+}
+
+priv struct ByteStream {
+    recv: Reassembler
+    sent: u64
+    send_limit: u64
+    recv_limit: u64
+    send_closed: bool
+    fin_delivered: bool = false
+}
+
+pub struct StreamTable {
+    server: bool
+    peer: TransportParams
+    local: TransportParams
+    opened: [u64; 4]
+    ids: Map<u64, u64>
+    streams: Vec<ByteStream>
+    pending: Vec<Frame>
+    sent: u64
+    received: u64
+}
+
+pub fn StreamTable.new(server: bool, peer: TransportParams, local: TransportParams) -> StreamTable {
+    StreamTable {
+        server,
+        peer: peer.clone(),
+        local: local.clone(),
+        opened: [0u64; 4],
+        ids: Map.new(),
+        streams: Vec.new(),
+        pending: Vec.new(),
+        sent: 0u64,
+        received: 0u64,
+    }
+}
+
+priv fn local_id(t: StreamTable, id: u64) -> bool {
+    ((id & 1u64) == 1u64) == t.server
+}
+
+priv fn stream_limit(p: TransportParams, id: u64) -> u64 {
+    if (id & 2u64) != 0u64 {
+        p.initial_max_streams_uni
+    } else {
+        p.initial_max_streams_bidi
+    }
+}
+
+priv fn byte_limit(p: TransportParams, id: u64, local: bool) -> u64 {
+    if (id & 2u64) != 0u64 {
+        p.initial_max_stream_data_uni
+    } else if local {
+        p.initial_max_stream_data_bidi_local
+    } else {
+        p.initial_max_stream_data_bidi_remote
+    }
+}
+
+pub fn StreamTable.open(mut t: StreamTable, bidi: bool) -> u64 fails { Error } {
+    let ty = (if t.server { 1u64 } else { 0u64 }) | (if bidi { 0u64 } else { 2u64 })
+    let n = t.opened[ty]
+    if n >= stream_limit(t.peer, ty) || n >= (1u64 << 60) {
+        fail Error.Transport { kind: .StreamLimitError }
+    }
+    t.opened[ty] += 1u64
+    (n << 2) | ty
+}
+
+priv fn stream_slot(mut t: StreamTable, id: u64, sending: bool, peer_event: bool) -> u64 fails { Error } {
+    if id > VARINT_MAX {
+        fail Error.Transport { kind: .StreamStateError }
+    }
+    let local = local_id(t, id)
+    if (id & 2u64) != 0u64 && local != sending {
+        fail Error.Transport { kind: .StreamStateError }
+    }
+    let ty = id & 3u64
+    let n = id >> 2
+    if n >= t.opened[ty] {
+        if local || !peer_event {
+            fail Error.Transport { kind: .StreamStateError }
+        }
+        if n >= stream_limit(t.local, id) {
+            fail Error.Transport { kind: .StreamLimitError }
+        }
+        t.opened[ty] = n + 1u64
+    }
+    if t.ids.lookup(id) is .Some(idx) {
+        return idx
+    }
+    let idx = t.streams.len()
+    t.ids.insert(id, idx)
+    t.streams.push(ByteStream {
+        recv: Reassembler.new(),
+        sent: 0u64,
+        send_limit: byte_limit(t.peer, id, !local),
+        recv_limit: byte_limit(t.local, id, local),
+        send_closed: false,
+    })
+    idx
+}
+
+pub fn StreamTable.send_window(mut t: StreamTable, id: u64) -> u64 fails { Error } {
+    let i = stream_slot(mut t, id, true, false)?
+    if t.streams[i].send_closed {
+        return 0u64
+    }
+    std.num.min(t.streams[i].send_limit - t.streams[i].sent, t.peer.initial_max_data - t.sent)
+}
+
+pub fn StreamTable.recv_window(mut t: StreamTable, id: u64) -> u64 fails { Error } {
+    let i = stream_slot(mut t, id, false, false)?
+    std.num.min(t.streams[i].recv_limit - t.streams[i].recv.highest, t.local.initial_max_data - t.received)
+}
+
+pub fn StreamTable.receive(mut t: StreamTable, id: u64, offset: u64, data: [u8], fin: bool) -> () fails { Error } {
+    let i = stream_slot(mut t, id, false, true)?
+    if offset > VARINT_MAX || data.len() > VARINT_MAX - offset {
+        fail Error.Transport { kind: .FrameEncodingError }
+    }
+    let end = offset + data.len()
+    let highest = t.streams[i].recv.highest
+    let delta = std.num.max(highest, end) - highest
+    if end > t.streams[i].recv_limit || delta > t.local.initial_max_data - t.received {
+        fail Error.Transport { kind: .FlowControlError }
+    }
+    t.streams[i].recv.push(offset, data, fin)?
+    t.received += delta
+}
+
+pub fn StreamTable.read_available(mut t: StreamTable, id: u64, max_bytes: u64) -> (Vec<u8>, bool) fails { Error } {
+    let i = stream_slot(mut t, id, false, false)?
+    if t.streams[i].fin_delivered {
+        return (Vec.new(), false)
+    }
+    let (bytes, fin) = t.streams[i].recv.read_available(max_bytes)
+    if fin {
+        t.streams[i].fin_delivered = true
+    }
+    (move bytes, fin)
+}
+
+pub fn StreamTable.send(mut t: StreamTable, id: u64, data: [u8], fin: bool) -> () fails { Error } {
+    let window = t.send_window(id)?
+    let i = stream_slot(mut t, id, true, false)?
+    if t.streams[i].send_closed {
+        fail Error.Transport { kind: .StreamStateError }
+    }
+    if data.len() > window {
+        fail Error.Transport { kind: .FlowControlError }
+    }
+    t.pending.push(.Stream {
+        stream_id: id,
+        offset: t.streams[i].sent,
+        fin,
+        data: data.to_vec(),
+    })
+    t.streams[i].sent += data.len()
+    t.sent += data.len()
+    t.streams[i].send_closed = fin
+}
+
+pub fn StreamTable.take_pending(mut t: StreamTable) -> Vec<Frame> {
+    let frames = move t.pending
+    t.pending = Vec.new()
+    frames
+}
+
+// Queue new absolute receive credits only when the advertised limit grows.
+pub fn StreamTable.grant_data(mut t: StreamTable, limit: u64) -> () fails { Error } {
+    if limit > VARINT_MAX {
+        fail Error.InvalidState
+    }
+    if limit > t.local.initial_max_data {
+        t.local.initial_max_data = limit
+        t.pending.push(.MaxData { max_data: limit })
+    }
+}
+
+pub fn StreamTable.grant_stream_data(mut t: StreamTable, id: u64, limit: u64) -> () fails { Error } {
+    if limit > VARINT_MAX {
+        fail Error.InvalidState
+    }
+    let i = stream_slot(mut t, id, false, false)?
+    if limit > t.streams[i].recv_limit {
+        t.streams[i].recv_limit = limit
+        t.pending.push(.MaxStreamData { stream_id: id, max_data: limit })
+    }
+}
+
+pub fn StreamTable.grant_streams(mut t: StreamTable, bidi: bool, limit: u64) -> () fails { Error } {
+    if limit > (1u64 << 60) {
+        fail Error.InvalidState
+    }
+    let old = if bidi {
+        t.local.initial_max_streams_bidi
+    } else {
+        t.local.initial_max_streams_uni
+    }
+    if limit > old {
+        if bidi {
+            t.local.initial_max_streams_bidi = limit
+        } else {
+            t.local.initial_max_streams_uni = limit
+        }
+        t.pending.push(.MaxStreams { bidi, max_streams: limit })
+    }
+}
+
+pub fn StreamTable.update_max_data(mut t: StreamTable, limit: u64) {
+    t.peer.initial_max_data = std.num.max(t.peer.initial_max_data, limit)
+}
+
+pub fn StreamTable.update_max_stream_data(mut t: StreamTable, id: u64, limit: u64) -> () fails { Error } {
+    let i = stream_slot(mut t, id, true, true)?
+    t.streams[i].send_limit = std.num.max(t.streams[i].send_limit, limit)
+}
+
+pub fn StreamTable.update_max_streams(mut t: StreamTable, bidi: bool, limit: u64) -> () fails { Error } {
+    if limit > (1u64 << 60) {
+        fail Error.Transport { kind: .FrameEncodingError }
+    }
+    if bidi {
+        t.peer.initial_max_streams_bidi = std.num.max(t.peer.initial_max_streams_bidi, limit)
+    } else {
+        t.peer.initial_max_streams_uni = std.num.max(t.peer.initial_max_streams_uni, limit)
+    }
+}

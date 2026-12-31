@@ -1,0 +1,856 @@
+namespace veil.http
+
+pub struct H3StreamWrite {
+    pub stream_id: u64
+    pub data: Vec<u8>
+    pub fin: bool
+}
+
+pub enum H3Event {
+    RequestReceived { stream_id: u64, head: RequestHead, body: Vec<u8> }
+    ResponseReceived { stream_id: u64, head: ResponseHead, body: Vec<u8> }
+    PeerSettingsReceived
+    GoAway { id: u64 }
+}
+
+priv struct H3Stream {
+    id: u64
+    kind: u64
+    wire: Vec<u8>
+    skip: u64
+    body: Vec<u8>
+    fields: Headers
+    head: bool
+    trailers: bool
+    blocked: bool
+    fin: bool
+    done: bool
+    sent: bool
+    method: Method
+}
+
+pub struct Http3Connection {
+    client: bool
+    spec: H3FingerprintSpec
+    decoder: QpackDecoder
+    blocked_limit: u64
+    peer_limit: u64
+    peer_settings: bool
+    control: bool
+    grease_uni_queued: bool
+    observed: H3ObservedFingerprint
+    streams: Vec<H3Stream>
+    writes: Vec<H3StreamWrite>
+    invalid: bool
+    goaway: u64
+}
+
+priv fn h3_start(mut c: Http3Connection) -> () fails { Error } {
+    let id = if c.client { H3_CLIENT_CONTROL_STREAM_ID } else { H3_SERVER_CONTROL_STREAM_ID }
+    let wire_settings: Vec<H3SettingWire.Fields> = Vec.with_capacity(c.spec.settings.len() + 1u64)
+    for i in 0u64..4u64 {
+        for j in 0u64..i {
+            if c.spec.pseudo_order[i] == c.spec.pseudo_order[j] {
+                fail Error.ProtocolError
+            }
+        }
+    }
+    for i in 0u64..c.spec.settings.len() {
+        let v = c.spec.settings[i]
+        if v.id >= H3_RESERVED_SETTING_MIN && v.id <= H3_RESERVED_SETTING_MAX {
+            fail Error.ProtocolError
+        }
+        if (v.id == H3_ENABLE_CONNECT_PROTOCOL || v.id == H3_DATAGRAM) && v.value > 1u64 {
+            fail Error.ProtocolError
+        }
+        if h3_get(c.spec.settings[0..i], v.id, std.u64.MAX) != std.u64.MAX {
+            fail Error.ProtocolError
+        }
+        wire_settings.push(H3SettingWire.Fields { id: v.id, value: v.value })
+    }
+    if c.spec.grease_setting is .Some((k, v)) {
+        if !is_h3_grease(k) || h3_get(c.spec.settings.view_of(), k, std.u64.MAX) != std.u64.MAX {
+            fail Error.ProtocolError
+        }
+        wire_settings.push(H3SettingWire.Fields { id: k, value: v })
+    }
+    if c.spec.grease_uni_stream_type is .Some(stype) {
+        if !is_h3_grease(stype) {
+            fail Error.ProtocolError
+        }
+    }
+    let settings: Vec<u8> = Vec.new()
+    let _ = try {
+        H3SettingsPayload.append(mut settings, entries: wire_settings.view_of())?
+    } catch {
+        _ => fail Error.ProtocolError,
+    }
+    let data: Vec<u8> = Vec.new()
+    data.push(H3_STREAM_CONTROL.to_u8())
+    h3_write_frame(H3_FRAME_SETTINGS, settings.view_of(), mut data)?
+    if c.spec.grease_frame_id is .Some(k) {
+        if !is_h3_grease(k) {
+            fail Error.ProtocolError
+        }
+        h3_write_frame(k, b"", mut data)?
+    }
+    c.writes.push(H3StreamWrite { stream_id: id, data: move data, fin: false })
+    for i in 0u64..2u64 {
+        let prefix: Vec<u8> = Vec.new()
+        prefix.push((H3_STREAM_QPACK_ENCODER + i).to_u8())
+        c.writes.push(H3StreamWrite { stream_id: id + 4u64 + 4u64 * i, data: move prefix, fin: false })
+    }
+}
+
+priv fn h3_new(client: bool, spec: H3FingerprintSpec) -> Http3Connection {
+    let capacity = h3_get(spec.settings.view_of(), H3_QPACK_MAX_TABLE_CAPACITY, 0u64)
+    let limit = h3_get(spec.settings.view_of(), H3_MAX_FIELD_SECTION_SIZE, H3_DEFAULT_FIELD_SECTION_LIMIT)
+    let blocked_limit = h3_get(spec.settings.view_of(), H3_QPACK_BLOCKED_STREAMS, 0u64)
+    let c = Http3Connection {
+        client,
+        spec: spec.clone(),
+        decoder: QpackDecoder.new(capacity, limit),
+        blocked_limit,
+        peer_limit: VARINT_MAX,
+        peer_settings: false,
+        control: false,
+        grease_uni_queued: false,
+        observed: H3ObservedFingerprint {
+            settings: Vec.new(),
+            pseudo_order: Vec.new(),
+            saw_qpack_encoder_stream: false,
+            saw_qpack_decoder_stream: false,
+        },
+        streams: Vec.new(),
+        writes: Vec.new(),
+        invalid: false,
+        goaway: VARINT_MAX,
+    }
+    c.invalid = (try h3_start(mut c)) is .Err(_)
+    c
+}
+
+pub fn Http3Connection.new_client(spec: H3FingerprintSpec) -> Http3Connection {
+    h3_new(true, spec)
+}
+
+pub fn Http3Connection.new_server() -> Http3Connection {
+    h3_new(false, h3_profile([.Method, .Authority, .Scheme, .Path]))
+}
+
+/// Queues the optional 4th client GREASE unidirectional stream (`stream_id = 14`) once the peer's
+/// `initial_max_streams_uni >= 4` limit is known (RFC 9114 §6.2.3).
+pub fn Http3Connection.queue_grease_uni_stream_if_allowed(
+    mut c: Http3Connection,
+    peer_max_streams_uni: u64,
+) -> () fails { Error } {
+    if c.invalid || !c.client || c.grease_uni_queued || peer_max_streams_uni < H3_MIN_UNI_STREAMS_FOR_GREASE {
+        return
+    }
+    let .Some(stype) = c.spec.grease_uni_stream_type else {
+        c.grease_uni_queued = true
+        return
+    }
+    if !is_h3_grease(stype) {
+        c.invalid = true
+        fail Error.ProtocolError
+    }
+    let gdata: Vec<u8> = Vec.new()
+    let _ = write_varint(stype, mut gdata)?
+    c.writes.push(H3StreamWrite {
+        stream_id: H3_CLIENT_GREASE_UNI_STREAM_ID,
+        data: move gdata,
+        fin: false,
+    })
+    c.grease_uni_queued = true
+}
+
+pub fn Http3Connection.is_open(c: Http3Connection) -> bool {
+    !c.invalid && c.goaway == VARINT_MAX
+}
+
+pub fn Http3Connection.take_writes(mut c: Http3Connection) -> Vec<H3StreamWrite> {
+    let out = move c.writes
+    c.writes = Vec.new()
+    out
+}
+
+pub fn Http3Connection.observed_fingerprint(c: Http3Connection) -> Option<H3ObservedFingerprint> {
+    if !c.peer_settings {
+        return .None
+    }
+    .Some(c.observed.clone())
+}
+
+priv fn h3_slot(mut c: Http3Connection, id: u64) -> u64 {
+    for i in 0u64..c.streams.len() {
+        if c.streams[i].id == id {
+            return i
+        }
+    }
+    let idx = c.streams.len()
+    c.streams.push(H3Stream {
+        id,
+        kind: std.u64.MAX,
+        wire: Vec.new(),
+        skip: 0u64,
+        body: Vec.new(),
+        fields: Headers.new(),
+        head: false,
+        trailers: false,
+        blocked: false,
+        fin: false,
+        done: false,
+        sent: false,
+        method: .Get,
+    })
+    idx
+}
+
+priv fn h3_regular(name: str, value: str) -> () fails { Error } {
+    validate_header_name_str(name)?
+    validate_header_value_str(value)?
+    for i in 0u64..name.len() {
+        if ascii_lower_byte(name.byte(i)) != name.byte(i) {
+            fail Error.MalformedHeader
+        }
+    }
+    if name == "connection" || name == "proxy-connection" || name == "keep-alive" || name == "transfer-encoding" || name == "upgrade" {
+        fail Error.MalformedHeader
+    }
+    if name == "te" && !ascii_eq_ignore_case_str(value, "trailers") {
+        fail Error.MalformedHeader
+    }
+}
+
+priv fn h3_length(headers: Headers, body_len: u64, method: Method, status: u16) -> () fails { Error } {
+    let absent = status == 204u16 || status == 304u16 || (method == .Head && status != 0u16)
+    if absent && body_len != 0u64 {
+        fail Error.ProtocolError
+    }
+    let previous: Option<u64> = .None
+    for i in 0u64..headers.len() {
+        if !ascii_eq_ignore_case_str(headers.items[i].name, "content-length") {
+            continue
+        }
+        if status == 204u16 || (method == .Connect && status >= 200u16 && status < 300u16) {
+            fail Error.MalformedHeader
+        }
+        let value = headers.items[i].value
+        if value.len() == 0u64 {
+            fail Error.MalformedHeader
+        }
+        let n = 0u64
+        for j in 0u64..value.len() {
+            let b = value.byte(j)
+            if b < ASCII_ZERO || b > ASCII_NINE {
+                fail Error.MalformedHeader
+            }
+            let digit = (b - ASCII_ZERO).to_u64()
+            if n > (std.u64.MAX - digit) / 10u64 {
+                fail Error.MalformedHeader
+            }
+            n = n * 10u64 + digit
+        }
+        if previous is .Some(old) && old != n {
+            fail Error.MalformedHeader
+        }
+        if !absent && body_len != n {
+            fail Error.MalformedHeader
+        }
+        previous = .Some(n)
+    }
+}
+
+priv fn h3_lower(name: str) -> str fails { Error } {
+    for i in 0u64..name.len() {
+        if name.byte(i) != ascii_lower_byte(name.byte(i)) {
+            let raw = std.bytes.of_str(name)
+            for j in i..raw.len() {
+                raw[j] = ascii_lower_byte(raw[j])
+            }
+            return try {
+                std.bytes.to_str(raw.view_of())?.clone()
+            } catch {
+                _ => fail Error.MalformedHeader,
+            }
+        }
+    }
+    name.clone()
+}
+
+priv fn h3_send(mut c: Http3Connection, idx: u64, mut fields: Headers, headers: Headers, body: [u8]) -> () fails { Error } {
+    let size = 0u64
+    for i in 0u64..fields.len() {
+        validate_header_value_str(fields.items[i].value)?
+        size += q_size(fields.items[i])
+    }
+    for i in 0u64..headers.len() {
+        let h = headers.items[i]
+        let key = h3_lower(h.name)?
+        h3_regular(key, h.value)?
+        size += q_size(h)
+        fields.items.push(Header { name: move key, value: h.value.clone() })
+    }
+    if size > c.peer_limit {
+        fail Error.HeaderListTooLarge
+    }
+    let data: Vec<u8> = Vec.new()
+    let block = qpack_encode(fields, c.spec.use_huffman)
+    h3_write_frame(H3_FRAME_HEADERS, block.view_of(), mut data)?
+    if body.len() > 0u64 {
+        h3_write_frame(H3_FRAME_DATA, body, mut data)?
+    }
+    c.writes.push(H3StreamWrite { stream_id: c.streams[idx].id, data: move data, fin: true })
+    c.streams[idx].sent = true
+}
+
+pub fn Http3Connection.open_request(mut c: Http3Connection, stream_id: u64, head: RequestHead, body: [u8]) -> () fails { Error } {
+    if c.invalid || !c.client || stream_id >= c.goaway || stream_id % 4u64 != 0u64 {
+        fail Error.ProtocolError
+    }
+    let idx = h3_slot(mut c, stream_id)
+    if c.streams[idx].sent {
+        fail Error.StreamClosed
+    }
+    if head.method == .Connect {
+        if head.authority.len() == 0u64 {
+            fail Error.MalformedHeader
+        }
+    } else if head.scheme.len() == 0u64 || head.path.len() == 0u64 {
+        fail Error.MalformedHeader
+    }
+    if head.authority.len() == 0u64 && !head.headers.contains("host") {
+        fail Error.MalformedHeader
+    }
+    h3_length(head.headers, body.len(), head.method, 0u16)?
+    c.streams[idx].method = head.method
+    let fields = Headers.new()
+    for i in 0u64..4u64 {
+        let p = c.spec.pseudo_order[i]
+        if head.method == .Connect && (p == .Scheme || p == .Path) {
+            continue
+        }
+        if p == .Authority && head.authority.len() == 0u64 {
+            continue
+        }
+        let h = match p {
+            .Method => Header { name: ":method", value: head.method.as_str() },
+            .Authority => Header { name: ":authority", value: head.authority.clone() },
+            .Scheme => Header { name: ":scheme", value: head.scheme.clone() },
+            .Path => Header { name: ":path", value: head.path.clone() },
+        }
+        fields.items.push(move h)
+    }
+    h3_send(mut c, idx, mut fields, head.headers, body)?
+}
+
+pub fn Http3Connection.send_response(mut c: Http3Connection, stream_id: u64, head: ResponseHead, body: [u8]) -> () fails { Error } {
+    if c.invalid || c.client || stream_id > VARINT_MAX || stream_id % 4u64 != 0u64 || head.status < 200u16 || head.status > 599u16 {
+        fail Error.ProtocolError
+    }
+    let idx = h3_slot(mut c, stream_id)
+    if !c.streams[idx].done || c.streams[idx].sent {
+        fail Error.StreamClosed
+    }
+    h3_length(head.headers, body.len(), c.streams[idx].method, head.status)?
+    let fields = Headers.new()
+    fields.items.push(Header { name: ":status", value: "${head.status}" })
+    h3_send(mut c, idx, mut fields, head.headers, body)?
+}
+
+priv fn h3_settings(mut c: Http3Connection, payload: [u8]) -> () fails { Error } {
+    let parsed = try {
+        H3SettingsPayload.view(payload)?
+    } catch {
+        _ => fail Error.ProtocolError,
+    }
+    let entries = parsed.entries()
+    let settings: Vec<H3Setting> = Vec.with_capacity(entries.len())
+    for idx in 0u64..entries.len() {
+        let entry = try {
+            H3SettingWire.at(entries, idx)?
+        } catch {
+            _ => fail Error.ProtocolError,
+        }
+        let id = entry.id()
+        let value = entry.value()
+        if id >= H3_RESERVED_SETTING_MIN && id <= H3_RESERVED_SETTING_MAX {
+            fail Error.ProtocolError
+        }
+        if (id == H3_ENABLE_CONNECT_PROTOCOL || id == H3_DATAGRAM) && value > 1u64 {
+            fail Error.ProtocolError
+        }
+        if h3_get(settings.view_of(), id, std.u64.MAX) != std.u64.MAX {
+            fail Error.ProtocolError
+        }
+        settings.push(H3Setting { id, value })
+    }
+    c.peer_limit = h3_get(settings.view_of(), H3_MAX_FIELD_SECTION_SIZE, VARINT_MAX)
+    c.observed.settings = move settings
+    c.peer_settings = true
+}
+
+priv fn h3_status(value: str) -> u16 fails { Error } {
+    if value.len() != 3u64 {
+        fail Error.MalformedHeader
+    }
+    let n = 0u16
+    for i in 0u64..3u64 {
+        let ch = value.byte(i)
+        if ch < ASCII_ZERO || ch > ASCII_NINE {
+            fail Error.MalformedHeader
+        }
+        n = n * 10u16 + (ch - ASCII_ZERO).to_u16()
+    }
+    if n < 100u16 || n > 599u16 || n == 101u16 {
+        fail Error.MalformedHeader
+    }
+    n
+}
+
+priv fn h3_finish(mut c: Http3Connection, idx: u64, mut events: Vec<H3Event>) -> () fails { Error } {
+    if !c.streams[idx].head {
+        fail Error.ProtocolError
+    }
+    let fields = std.mem.replace(mut c.streams[idx].fields, Headers.new())
+    let headers = Headers.new()
+    let order: Vec<PseudoHeader> = Vec.new()
+    let method: Option<Method> = .None
+    let status = 0u16
+    let path = ""
+    let scheme = ""
+    let authority = ""
+    for i in 0u64..fields.len() {
+        let h = fields.items[i]
+        if h.name.len() == 0u64 {
+            fail Error.MalformedHeader
+        }
+        if h.name.byte(0) != ASCII_COLON {
+            h3_regular(h.name, h.value)?
+            headers.items.push(h.clone())
+            continue
+        }
+        if headers.len() != 0u64 {
+            fail Error.MalformedHeader
+        }
+        validate_header_value_str(h.value)?
+        if h.value.len() == 0u64 {
+            fail Error.MalformedHeader
+        }
+        if c.client {
+            if h.name != ":status" || status != 0u16 {
+                fail Error.MalformedHeader
+            }
+            status = h3_status(h.value)?
+        } else if h.name == ":method" && method is .None {
+            let raw = std.bytes.of_str(h.value)
+            method = Method.from_bytes(raw.view_of())
+            if method is .None {
+                fail Error.MalformedHeader
+            }
+            order.push(.Method)
+        } else if h.name == ":scheme" && scheme.len() == 0u64 {
+            scheme = h.value.clone()
+            order.push(.Scheme)
+        } else if h.name == ":authority" && authority.len() == 0u64 {
+            authority = h.value.clone()
+            order.push(.Authority)
+        } else if h.name == ":path" && path.len() == 0u64 {
+            path = h.value.clone()
+            order.push(.Path)
+        } else {
+            fail Error.MalformedHeader
+        }
+    }
+    let id = c.streams[idx].id
+    let body = std.mem.replace(mut c.streams[idx].body, Vec.new())
+    if c.client {
+        if status < 200u16 {
+            fail Error.MalformedHeader
+        }
+        h3_length(headers, body.len(), c.streams[idx].method, status)?
+        events.push(.ResponseReceived {
+            stream_id: id,
+            head: ResponseHead { status, reason: "", headers: move headers },
+            body: move body,
+        })
+    } else {
+        let m = method.unwrap_or(.Get)
+        if method is .None {
+            fail Error.MalformedHeader
+        }
+        if authority.len() == 0u64 && !headers.contains("host") {
+            fail Error.MalformedHeader
+        }
+        h3_length(headers, body.len(), m, 0u16)?
+        c.streams[idx].method = m
+        if m == .Connect {
+            if authority.len() == 0u64 || scheme.len() != 0u64 || path.len() != 0u64 {
+                fail Error.MalformedHeader
+            }
+        } else if scheme.len() == 0u64 || path.len() == 0u64 {
+            fail Error.MalformedHeader
+        }
+        if c.observed.pseudo_order.len() == 0u64 {
+            c.observed.pseudo_order = move order
+        }
+        events.push(.RequestReceived {
+            stream_id: id,
+            head: RequestHead {
+                method: m,
+                authority: move authority,
+                scheme: move scheme,
+                path: move path,
+                headers: move headers,
+            },
+            body: move body,
+        })
+    }
+    c.streams[idx].done = true
+}
+
+priv fn h3_stream_type(mut c: Http3Connection, idx: u64, kind: u64) -> () fails { Error } {
+    if kind == H3_STREAM_CONTROL {
+        if c.control {
+            fail Error.ProtocolError
+        }
+        c.control = true
+    } else if kind == H3_STREAM_QPACK_ENCODER {
+        if c.observed.saw_qpack_encoder_stream {
+            fail Error.ProtocolError
+        }
+        c.observed.saw_qpack_encoder_stream = true
+    } else if kind == H3_STREAM_QPACK_DECODER {
+        if c.observed.saw_qpack_decoder_stream {
+            fail Error.ProtocolError
+        }
+        c.observed.saw_qpack_decoder_stream = true
+    } else if kind == H3_STREAM_PUSH {
+        fail Error.ProtocolError
+    } else if is_h3_grease(kind) {
+        c.observed.saw_grease_uni_stream = true
+    }
+    c.streams[idx].kind = kind
+}
+
+priv fn h3_frame_type(c: Http3Connection, idx: u64, tag: u64, size: u64) -> bool fails { Error } {
+    if tag == H3_RESERVED_H2_PRIORITY || tag == H3_RESERVED_H2_PING || tag == H3_RESERVED_H2_WINDOW_UPDATE || tag == H3_RESERVED_H2_CONTINUATION {
+        fail Error.ProtocolError
+    }
+    if c.streams[idx].kind == H3_STREAM_CONTROL {
+        if !c.peer_settings && tag != H3_FRAME_SETTINGS {
+            fail Error.ProtocolError
+        }
+        if tag == H3_FRAME_SETTINGS {
+            if c.peer_settings || size > H3_MAX_SETTINGS_PAYLOAD_LEN {
+                fail Error.ProtocolError
+            }
+            return true
+        }
+        if tag == H3_FRAME_GOAWAY || tag == H3_FRAME_CANCEL_PUSH || tag == H3_FRAME_MAX_PUSH_ID {
+            if size > 8u64 || (tag != H3_FRAME_GOAWAY && c.client) {
+                fail Error.ProtocolError
+            }
+            return true
+        }
+        if tag == H3_FRAME_DATA || tag == H3_FRAME_HEADERS || tag == H3_FRAME_PUSH_PROMISE {
+            fail Error.ProtocolError
+        }
+    } else {
+        if tag == H3_FRAME_DATA {
+            if !c.streams[idx].head || c.streams[idx].trailers {
+                fail Error.ProtocolError
+            }
+            if size > DEFAULT_MAX_BODY_BYTES - c.streams[idx].body.len() {
+                fail Error.BodyTooLarge
+            }
+            return true
+        }
+        if tag == H3_FRAME_HEADERS {
+            if c.streams[idx].trailers {
+                fail Error.ProtocolError
+            }
+            if size > 32u64 && (size - 32u64) / 4u64 > c.decoder.max_field_section_size {
+                fail Error.HeaderListTooLarge
+            }
+            return true
+        }
+        if tag == H3_FRAME_CANCEL_PUSH || tag == H3_FRAME_SETTINGS || tag == H3_FRAME_PUSH_PROMISE || tag == H3_FRAME_GOAWAY || tag == H3_FRAME_MAX_PUSH_ID {
+            fail Error.ProtocolError
+        }
+    }
+    false
+}
+
+priv fn h3_headers(mut c: Http3Connection, idx: u64, payload: [u8]) -> bool fails { Error } {
+    let ack: Vec<u8> = Vec.new()
+    let fields = try {
+        c.decoder.decode(c.streams[idx].id, payload, mut ack)?
+    } catch {
+        Error.NeedMore => {
+            if !c.streams[idx].blocked {
+                let count = 0u64
+                for i in 0u64..c.streams.len() {
+                    if c.streams[i].blocked {
+                        count += 1u64
+                    }
+                }
+                if count >= c.blocked_limit {
+                    fail Error.QpackDecodeFailed
+                }
+                c.streams[idx].blocked = true
+            }
+            return false
+        },
+        e => fail e,
+    }
+    c.streams[idx].blocked = false
+    if ack.len() > 0u64 {
+        let dec_id = if c.client { H3_CLIENT_QPACK_DEC_STREAM_ID } else { H3_SERVER_QPACK_DEC_STREAM_ID }
+        c.writes.push(H3StreamWrite { stream_id: dec_id, data: move ack, fin: false })
+    }
+    if c.streams[idx].head {
+        for i in 0u64..fields.len() {
+            if fields.items[i].name == "content-length" {
+                fail Error.MalformedHeader
+            }
+            h3_regular(fields.items[i].name, fields.items[i].value)?
+        }
+        c.streams[idx].trailers = true
+    } else {
+        if c.client && fields.len() > 0u64 && fields.items[0].name == ":status" && h3_status(fields.items[0].value)? < 200u16 {
+            for i in 1u64..fields.len() {
+                h3_regular(fields.items[i].name, fields.items[i].value)?
+            }
+            return true
+        }
+        c.streams[idx].fields = move fields
+        c.streams[idx].head = true
+    }
+    true
+}
+
+priv fn h3_frames(mut c: Http3Connection, idx: u64, src: [u8], mut events: Vec<H3Event>) -> u64 fails { Error } {
+    let at = 0u64
+    while at < src.len() {
+        if c.streams[idx].skip > 0u64 {
+            let count = if c.streams[idx].skip < src.len() - at { c.streams[idx].skip } else { src.len() - at }
+            at += count
+            c.streams[idx].skip -= count
+            continue
+        }
+        let (tag, pos) = try {
+            read_varint(src, at)?
+        } catch {
+            Error.NeedMore => break,
+            e => fail e,
+        }
+        let (size, start) = try {
+            read_varint(src, pos)?
+        } catch {
+            Error.NeedMore => break,
+            e => fail e,
+        }
+        if !h3_frame_type(c, idx, tag, size)? {
+            if is_h3_grease(tag) && c.observed.grease_frame_ids.len() < H3_MAX_OBSERVED_GREASE_FRAMES {
+                c.observed.grease_frame_ids.push(tag)
+            }
+            at = start
+            c.streams[idx].skip = size
+            continue
+        }
+        if size > src.len() - start {
+            break
+        }
+        let (frame, _) = try {
+            H3Frame.read(src[at..(start + size)])?
+        } catch {
+            _ => fail Error.ProtocolError,
+        }
+        let payload = frame.payload()
+        if tag == H3_FRAME_SETTINGS {
+            try {
+                h3_settings(mut c, payload)?
+            } catch {
+                _ => fail Error.ProtocolError,
+            }
+            events.push(.PeerSettingsReceived)
+        } else if tag == H3_FRAME_HEADERS {
+            if !h3_headers(mut c, idx, payload)? {
+                break
+            }
+        } else if tag == H3_FRAME_DATA {
+            for i in 0u64..payload.len() {
+                c.streams[idx].body.push(payload[i])
+            }
+        } else {
+            let cur = octet.Cursor.new(payload)
+            let id = try {
+                cur.decode(octet.Varint62.decode)?
+            } catch {
+                _ => fail Error.ProtocolError,
+            }
+            if !cur.is_empty() {
+                fail Error.ProtocolError
+            }
+            if tag == H3_FRAME_GOAWAY {
+                if id > c.goaway || (c.client && id % 4u64 != 0u64) {
+                    fail Error.ProtocolError
+                }
+                c.goaway = id
+                events.push(.GoAway { id })
+            } else if tag == H3_FRAME_CANCEL_PUSH {
+                fail Error.ProtocolError
+            }
+        }
+        at = start + size
+    }
+    at
+}
+
+priv fn h3_keep(mut stream: H3Stream, mut wire: Vec<u8>, at: u64) {
+    if at < wire.len() {
+        if at == 0u64 {
+            stream.wire = std.mem.replace(mut wire, Vec.new())
+        } else {
+            for i in at..wire.len() {
+                stream.wire.push(wire[i])
+            }
+        }
+    }
+}
+
+priv fn h3_bidi(mut c: Http3Connection, idx: u64, mut events: Vec<H3Event>) -> () fails { Error } {
+    let wire = std.mem.replace(mut c.streams[idx].wire, Vec.new())
+    let at = h3_frames(mut c, idx, wire.view_of(), mut events)?
+    if c.streams[idx].fin && !c.streams[idx].blocked {
+        if at != wire.len() || c.streams[idx].skip != 0u64 {
+            fail Error.ProtocolError
+        }
+        h3_finish(mut c, idx, mut events)?
+    } else {
+        h3_keep(mut c.streams[idx], mut wire, at)
+    }
+}
+
+priv fn h3_uni(mut c: Http3Connection, idx: u64, mut events: Vec<H3Event>) -> () fails { Error } {
+    let wire = std.mem.replace(mut c.streams[idx].wire, Vec.new())
+    let src = wire.view_of()
+    let at = 0u64
+    if c.streams[idx].kind == std.u64.MAX {
+        let (kind, next) = try {
+            read_varint(src, at)?
+        } catch {
+            Error.NeedMore => {
+                if !c.streams[idx].fin {
+                    h3_keep(mut c.streams[idx], mut wire, 0u64)
+                }
+                return
+            },
+            e => fail e,
+        }
+        h3_stream_type(mut c, idx, kind)?
+        at = next
+    }
+    let kind = c.streams[idx].kind
+    if kind != H3_STREAM_CONTROL && kind != H3_STREAM_QPACK_ENCODER && kind != H3_STREAM_QPACK_DECODER {
+        return
+    }
+    if c.streams[idx].fin {
+        fail Error.ProtocolError
+    }
+    if kind == H3_STREAM_CONTROL {
+        at += h3_frames(mut c, idx, src[at..src.len()], mut events)?
+    } else {
+        while at < src.len() {
+            if kind == H3_STREAM_QPACK_ENCODER {
+                let before = c.decoder.insert_count
+                let used = try {
+                    c.decoder.instruction(src[at..src.len()])?
+                } catch {
+                    Error.NeedMore => break,
+                    e => fail e,
+                }
+                at += used
+                if before != c.decoder.insert_count {
+                    for i in 0u64..c.streams.len() {
+                        if c.streams[i].blocked {
+                            h3_bidi(mut c, i, mut events)?
+                        }
+                    }
+                }
+            } else {
+                // Our encoder never inserts, so only stream cancellations are possible.
+                if (src[at] & QPACK_DECODER_CANCEL_MASK) != QPACK_DECODER_CANCEL_TAG {
+                    fail Error.QpackDecodeFailed
+                }
+                let next = at
+                let _ = try {
+                    q_int(src, mut next, QPACK_DECODER_CANCEL_PREFIX)?
+                } catch {
+                    Error.NeedMore => break,
+                    e => fail e,
+                }
+                at = next
+            }
+        }
+    }
+    h3_keep(mut c.streams[idx], mut wire, at)
+}
+
+pub fn Http3Connection.feed_stream(mut c: Http3Connection, stream_id: u64, data: [u8], fin: bool) -> Vec<H3Event> fails { Error } {
+    if c.invalid || stream_id > VARINT_MAX {
+        fail Error.ProtocolError
+    }
+    let uni = (stream_id & 2u64) != 0u64
+    if uni {
+        if (stream_id % 2u64 == 1u64) != c.client {
+            fail Error.ProtocolError
+        }
+    } else if stream_id % 4u64 != 0u64 {
+        fail Error.ProtocolError
+    }
+    let idx = h3_slot(mut c, stream_id)
+    if c.streams[idx].fin || (!uni && c.client && !c.streams[idx].sent) {
+        fail Error.StreamClosed
+    }
+    let events: Vec<H3Event> = Vec.new()
+    let at = 0u64
+    while true {
+        let len = if data.len() - at > H3_FEED_CHUNK_LEN { H3_FEED_CHUNK_LEN } else { data.len() - at }
+        let end = at + len
+        c.streams[idx].fin = fin && end == data.len()
+        let kind = c.streams[idx].kind
+        if uni && kind != std.u64.MAX && kind != H3_STREAM_CONTROL && kind != H3_STREAM_QPACK_ENCODER && kind != H3_STREAM_QPACK_DECODER {
+            c.streams[idx].fin = fin
+            break
+        }
+        for i in at..end {
+            c.streams[idx].wire.push(data[i])
+        }
+        try {
+            if c.streams[idx].blocked {
+                // QUIC can deliver DATA while the field section waits for the encoder.
+                let pending = c.streams[idx].wire.len()
+                if pending > DEFAULT_MAX_BODY_BYTES && (pending - DEFAULT_MAX_BODY_BYTES) / 8u64 > c.decoder.max_field_section_size {
+                    fail Error.BodyTooLarge
+                }
+            } else if uni {
+                h3_uni(mut c, idx, mut events)?
+            } else {
+                h3_bidi(mut c, idx, mut events)?
+            }
+        } catch {
+            e => {
+                c.invalid = true
+                fail e
+            },
+        }
+        if end == data.len() {
+            break
+        }
+        at = end
+    }
+    events
+}

@@ -1,0 +1,763 @@
+namespace veil.browser
+
+@derive(Copy, Eq)
+pub enum SameSite {
+    Lax
+    Strict
+    NoneSite
+}
+
+pub struct StoredCookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub host_only: bool
+    pub path: str
+    pub secure: bool
+    pub http_only: bool
+    pub same_site: SameSite
+    pub expires_unix: Option<i64>
+}
+
+pub struct CookieJar {
+    pub items: Vec<StoredCookie>
+}
+
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar { items: Vec.new() }
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    if host.len() == 0u64 {
+        return false
+    }
+    if host.byte(0) == 0x5bu8 {
+        return true
+    }
+    for i in 0u64..host.len() {
+        let c = host.byte(i)
+        if !((c >= 0x30u8 && c <= 0x39u8) || c == 0x2eu8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let view = raw.view_of()
+    let out: Vec<u8> = Vec.with_capacity(view.len())
+    for i in 0u64..view.len() {
+        out.push(veil.http.ascii_lower_byte(view[i]))
+    }
+    try {
+        std.bytes.to_str(out.view_of())?.clone()
+    } catch {
+        std.Malformed { at: _ } => s.clone(),
+    }
+}
+
+priv fn trim_ascii_slice(raw: [u8]) -> [u8] from { raw } {
+    let start = 0u64
+    let end = raw.len()
+    while start < end && (raw[start] == 0x20u8 || raw[start] == 0x09u8) {
+        start += 1u64
+    }
+    while end > start && (raw[end - 1u64] == 0x20u8 || raw[end - 1u64] == 0x09u8) {
+        end -= 1u64
+    }
+    raw[start..end]
+}
+
+priv fn bytes_to_str_opt(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(raw)?.clone())
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+}
+
+priv fn has_ctl_or_semicolon(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 0x20u8 || c == 0x7fu8 || c == 0x3bu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn starts_with_ignore_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if veil.http.ascii_lower_byte(s.byte(i)) != veil.http.ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_dot(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0x2eu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn default_cookie_path(request_path: str) -> str {
+    if request_path.len() == 0u64 || request_path.byte(0) != 0x2fu8 {
+        return "/"
+    }
+    let last_slash = 0u64
+    for i in 0u64..request_path.len() {
+        if request_path.byte(i) == 0x2fu8 {
+            last_slash = i
+        }
+    }
+    if last_slash == 0u64 {
+        return "/"
+    }
+    let raw = std.bytes.of_str(request_path)
+    bytes_to_str_opt(raw.view_of()[0..last_slash]) ?? "/"
+}
+
+/// RFC 6265 Section 5.1.3 domain-matching.
+pub fn domain_matches(request_host: str, cookie_domain: str, host_only: bool) -> bool {
+    let req = to_ascii_lower(request_host)
+    let dom = to_ascii_lower(cookie_domain)
+    if req == dom {
+        return true
+    }
+    if host_only || is_ip_literal(req) {
+        return false
+    }
+    if req.len() <= dom.len() {
+        return false
+    }
+    let diff = req.len() - dom.len()
+    if req.byte(diff - 1u64) != 0x2eu8 {
+        return false
+    }
+    for i in 0u64..dom.len() {
+        if req.byte(diff + i) != dom.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// RFC 6265 Section 5.1.4 path-matching.
+pub fn path_matches(request_path: str, cookie_path: str) -> bool {
+    if request_path == cookie_path {
+        return true
+    }
+    if request_path.len() < cookie_path.len() || cookie_path.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..cookie_path.len() {
+        if request_path.byte(i) != cookie_path.byte(i) {
+            return false
+        }
+    }
+    if cookie_path.byte(cookie_path.len() - 1u64) == 0x2fu8 {
+        return true
+    }
+    request_path.byte(cookie_path.len()) == 0x2fu8
+}
+
+priv fn parse_signed_i64(raw: [u8]) -> Option<i64> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let neg = false
+    let start = 0u64
+    if raw[0] == 0x2du8 {
+        neg = true
+        start = 1u64
+    } else if raw[0] == 0x2bu8 {
+        start = 1u64
+    }
+    if start >= raw.len() {
+        return .None
+    }
+    let acc = 0i64
+    for i in start..raw.len() {
+        let c = raw[i]
+        if c < 0x30u8 || c > 0x39u8 {
+            return .None
+        }
+        let digit = (c - 0x30u8).to_i64()
+        if acc > 922337203685477580i64 {
+            return .None
+        }
+        acc = acc * 10i64 + digit
+    }
+    if neg {
+        .Some(-acc)
+    } else {
+        .Some(acc)
+    }
+}
+
+priv fn parse_month(s: str) -> Option<i64> {
+    if veil.http.ascii_eq_ignore_case_str(s, "Jan") { return .Some(1i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Feb") { return .Some(2i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Mar") { return .Some(3i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Apr") { return .Some(4i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "May") { return .Some(5i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Jun") { return .Some(6i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Jul") { return .Some(7i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Aug") { return .Some(8i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Sep") { return .Some(9i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Oct") { return .Some(10i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Nov") { return .Some(11i64) }
+    if veil.http.ascii_eq_ignore_case_str(s, "Dec") { return .Some(12i64) }
+    .None
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn parse_http_date(val: str) -> Option<i64> {
+    // Handles IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let raw = std.bytes.of_str(val)
+    let b = raw.view_of()
+    let tokens: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 0x20u8 || c == 0x2cu8 || c == 0x2du8 || c == 0x09u8 {
+            if i > start {
+                let .Some(tok) = bytes_to_str_opt(b[start..i]) else { return .None }
+                tokens.push(move tok)
+            }
+            start = i + 1u64
+        }
+    }
+    if start < b.len() {
+        let .Some(tok) = bytes_to_str_opt(b[start..b.len()]) else { return .None }
+        tokens.push(move tok)
+    }
+    if tokens.len() < 5u64 {
+        return .None
+    }
+    let idx = if tokens.len() >= 6u64 { 1u64 } else { 0u64 }
+    let day_bytes = std.bytes.of_str(tokens[idx])
+    let .Some(day) = parse_signed_i64(day_bytes.view_of()) else {
+        return .None
+    }
+    let .Some(month) = parse_month(tokens[idx + 1u64]) else {
+        return .None
+    }
+    let year_bytes = std.bytes.of_str(tokens[idx + 2u64])
+    let .Some(year) = parse_signed_i64(year_bytes.view_of()) else {
+        return .None
+    }
+    let time_raw = std.bytes.of_str(tokens[idx + 3u64])
+    let tb = time_raw.view_of()
+    if tb.len() != 8u64 || tb[2] != 0x3au8 || tb[5] != 0x3au8 {
+        return .None
+    }
+    let .Some(hour) = parse_signed_i64(tb[0..2]) else { return .None }
+    let .Some(min) = parse_signed_i64(tb[3..5]) else { return .None }
+    let .Some(sec) = parse_signed_i64(tb[6..8]) else { return .None }
+    if day < 1i64 || day > 31i64 || hour < 0i64 || hour > 23i64 || min < 0i64 || min > 59i64 || sec < 0i64 || sec > 60i64 {
+        return .None
+    }
+    let days = days_from_civil(year, month, day)
+    .Some(days * 86400i64 + hour * 3600i64 + min * 60i64 + sec)
+}
+
+priv fn upsert_cookie(mut jar: CookieJar, cookie: StoredCookie, now_unix: i64) {
+    let keep: Vec<StoredCookie> = Vec.with_capacity(jar.items.len() + 1u64)
+    for i in 0u64..jar.items.len() {
+        let existing = jar.items[i]
+        let same_key = existing.name == cookie.name
+            && veil.http.ascii_eq_ignore_case_str(existing.domain, cookie.domain)
+            && existing.path == cookie.path
+        if !same_key {
+            keep.push(existing.clone())
+        }
+    }
+    let expired = match cookie.expires_unix {
+        .Some(exp) => exp <= now_unix,
+        .None => false,
+    }
+    if !expired {
+        keep.push(cookie.clone())
+    }
+    jar.items = move keep
+}
+
+/// Parses and stores a `Set-Cookie` header according to RFC 6265bis (`__Host-`, `__Secure-`, `SameSite`, domain/path boundaries).
+pub fn CookieJar.ingest_set_cookie(mut jar: CookieJar, url: veil.http.Url, header_val: str, now_unix: i64) -> bool {
+    let raw = std.bytes.of_str(header_val)
+    let b = raw.view_of()
+    if b.len() == 0u64 {
+        return false
+    }
+
+    let parts: Vec<[u8]> = Vec.new()
+    let start = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == 0x3bu8 {
+            parts.push(b[start..i])
+            start = i + 1u64
+        }
+    }
+    parts.push(b[start..b.len()])
+    if parts.len() == 0u64 {
+        return false
+    }
+
+    let first = parts[0]
+    let eq_pos = std.u64.MAX
+    for i in 0u64..first.len() {
+        if first[i] == 0x3du8 {
+            eq_pos = i
+            break
+        }
+    }
+    if eq_pos == std.u64.MAX {
+        return false
+    }
+
+    let name_slice = trim_ascii_slice(first[0..eq_pos])
+    let val_slice = trim_ascii_slice(first[(eq_pos + 1u64)..first.len()])
+    if name_slice.len() == 0u64 {
+        return false
+    }
+    let .Some(name) = bytes_to_str_opt(name_slice) else {
+        return false
+    }
+    let .Some(value) = bytes_to_str_opt(val_slice) else {
+        return false
+    }
+    if name.len() == 0u64 || has_ctl_or_semicolon(name) || has_ctl_or_semicolon(value) {
+        return false
+    }
+
+    let domain = to_ascii_lower(url.host)
+    let host_only = true
+    let has_domain_attr = false
+    let path = default_cookie_path(url.path)
+    let explicit_path: Option<str> = .None
+    let secure = false
+    let http_only = false
+    let same_site = SameSite.Lax
+    let max_age_exp: Option<i64> = .None
+    let date_exp: Option<i64> = .None
+
+    for i in 1u64..parts.len() {
+        let seg = trim_ascii_slice(parts[i])
+        if seg.len() == 0u64 {
+            continue
+        }
+        let a_eq = std.u64.MAX
+        for j in 0u64..seg.len() {
+            if seg[j] == 0x3du8 {
+                a_eq = j
+                break
+            }
+        }
+        let attr_name_opt = if a_eq == std.u64.MAX {
+            bytes_to_str_opt(seg)
+        } else {
+            bytes_to_str_opt(trim_ascii_slice(seg[0..a_eq]))
+        }
+        let .Some(attr_name) = attr_name_opt else {
+            return false
+        }
+        let attr_val_slice = if a_eq == std.u64.MAX {
+            seg[0..0]
+        } else {
+            trim_ascii_slice(seg[(a_eq + 1u64)..seg.len()])
+        }
+        let .Some(attr_val) = bytes_to_str_opt(attr_val_slice) else {
+            return false
+        }
+
+        if veil.http.ascii_eq_ignore_case_str(attr_name, "Secure") {
+            secure = true
+        } else if veil.http.ascii_eq_ignore_case_str(attr_name, "HttpOnly") {
+            http_only = true
+        } else if veil.http.ascii_eq_ignore_case_str(attr_name, "Domain") {
+            has_domain_attr = true
+            let dom = to_ascii_lower(attr_val)
+            if dom.len() > 0u64 && dom.byte(0) == 0x2eu8 {
+                let dbytes = std.bytes.of_str(dom)
+                let .Some(stripped) = bytes_to_str_opt(dbytes.view_of()[1u64..dom.len()]) else {
+                    return false
+                }
+                dom = move stripped
+            }
+            if dom.len() == 0u64 || !contains_dot(dom) {
+                return false
+            }
+            if !domain_matches(url.host, dom, false) {
+                return false
+            }
+            domain = move dom
+            host_only = false
+        } else if veil.http.ascii_eq_ignore_case_str(attr_name, "Path") {
+            if attr_val.len() > 0u64 && attr_val.byte(0) == 0x2fu8 {
+                path = attr_val.clone()
+                explicit_path = .Some(attr_val)
+            }
+        } else if veil.http.ascii_eq_ignore_case_str(attr_name, "SameSite") {
+            if veil.http.ascii_eq_ignore_case_str(attr_val, "Strict") {
+                same_site = .Strict
+            } else if veil.http.ascii_eq_ignore_case_str(attr_val, "Lax") {
+                same_site = .Lax
+            } else if veil.http.ascii_eq_ignore_case_str(attr_val, "None") {
+                same_site = .NoneSite
+            }
+        } else if veil.http.ascii_eq_ignore_case_str(attr_name, "Max-Age") {
+            if parse_signed_i64(attr_val_slice) is .Some(delta) {
+                if delta <= 0i64 {
+                    max_age_exp = .Some(now_unix - 1i64)
+                } else {
+                    max_age_exp = .Some(now_unix + delta)
+                }
+            }
+        } else if veil.http.ascii_eq_ignore_case_str(attr_name, "Expires") {
+            if parse_http_date(attr_val) is .Some(ts) {
+                date_exp = .Some(ts)
+            }
+        }
+    }
+
+    let is_https = url.origin().is_https()
+    if starts_with_ignore_case(name, "__Secure-") {
+        if !secure || !is_https {
+            return false
+        }
+    }
+    if starts_with_ignore_case(name, "__Host-") {
+        if !secure || !is_https || has_domain_attr {
+            return false
+        }
+        let path_is_root = match explicit_path {
+            .Some(p) => p == "/",
+            .None => false,
+        }
+        if !path_is_root {
+            return false
+        }
+    }
+    if same_site == .NoneSite && !secure {
+        return false
+    }
+
+    let expires_unix = match max_age_exp {
+        .Some(ts) => Option.Some(ts),
+        .None => date_exp,
+    }
+
+    upsert_cookie(
+        mut jar,
+        StoredCookie {
+            name: move name,
+            value: move value,
+            domain: move domain,
+            host_only,
+            path: move path,
+            secure,
+            http_only,
+            same_site,
+            expires_unix,
+        },
+        now_unix,
+    )
+    true
+}
+
+/// Computes the `Cookie` request header value for `url`, respecting `Secure`, domain/path, expiry, and `SameSite`.
+pub fn CookieJar.cookie_header_for(
+    jar: CookieJar,
+    url: veil.http.Url,
+    initiator: Option<veil.http.Origin>,
+    intent: Intent,
+    now_unix: i64,
+) -> Option<str> {
+    let target_origin = url.origin()
+    let is_https = target_origin.is_https()
+    let is_same_site = match initiator {
+        .Some(init) => veil.http.Origin.is_same_site(init, target_origin),
+        .None => true,
+    }
+
+    let matched: Vec<StoredCookie> = Vec.new()
+    for i in 0u64..jar.items.len() {
+        let c = jar.items[i]
+        if c.expires_unix is .Some(exp) {
+            if exp <= now_unix {
+                continue
+            }
+        }
+        if c.secure && !is_https {
+            continue
+        }
+        if !domain_matches(url.host, c.domain, c.host_only) {
+            continue
+        }
+        if !path_matches(url.path, c.path) {
+            continue
+        }
+        if !is_same_site {
+            match c.same_site {
+                .Strict => continue,
+                .Lax => {
+                    if intent != .Navigate {
+                        continue
+                    }
+                },
+                .NoneSite => {},
+            }
+        }
+        matched.push(c.clone())
+    }
+
+    if matched.len() == 0u64 {
+        return .None
+    }
+
+    // Insertion sort by longer path first, preserving relative order on ties (RFC 6265 Section 5.4).
+    for i in 1u64..matched.len() {
+        let j = i
+        while j > 0u64 && matched[j - 1u64].path.len() < matched[j].path.len() {
+            let tmp = matched[j - 1u64].clone()
+            matched[j - 1u64] = matched[j].clone()
+            matched[j] = move tmp
+            j -= 1u64
+        }
+    }
+
+    let pairs: Vec<str> = Vec.with_capacity(matched.len())
+    for i in 0u64..matched.len() {
+        pairs.push("${matched[i].name}=${matched[i].value}")
+    }
+    .Some(std.text.join(pairs, "; "))
+}
+
+pub fn CookieJar.purge_expired(mut jar: CookieJar, now_unix: i64) {
+    let keep: Vec<StoredCookie> = Vec.with_capacity(jar.items.len())
+    for i in 0u64..jar.items.len() {
+        let c = jar.items[i]
+        let alive = match c.expires_unix {
+            .Some(exp) => exp > now_unix,
+            .None => true,
+        }
+        if alive {
+            keep.push(c.clone())
+        }
+    }
+    jar.items = move keep
+}
+
+pub struct CookieScope {
+    pub domain: str
+    pub path: str
+}
+
+/// Ergonomic setter for a domain-scoped secure Lax cookie.
+pub fn CookieJar.set(mut jar: CookieJar, scope: CookieScope, name: str, value: str) -> () fails { veil.http.Error } {
+    if name.len() == 0u64 || scope.domain.len() == 0u64 || scope.path.len() == 0u64 || scope.path.byte(0) != 0x2fu8 {
+        fail veil.http.Error.MalformedHeader
+    }
+    if has_ctl_or_semicolon(name)
+        || has_ctl_or_semicolon(value)
+        || has_ctl_or_semicolon(scope.domain)
+        || has_ctl_or_semicolon(scope.path)
+    {
+        fail veil.http.Error.HeaderInjection
+    }
+    let clean_dom = to_ascii_lower(scope.domain)
+    if clean_dom.byte(0) == 0x2eu8 {
+        let dbytes = std.bytes.of_str(clean_dom)
+        let .Some(stripped) = bytes_to_str_opt(dbytes.view_of()[1u64..clean_dom.len()]) else {
+            fail veil.http.Error.MalformedHeader
+        }
+        clean_dom = move stripped
+    }
+    if clean_dom.len() == 0u64 {
+        fail veil.http.Error.MalformedHeader
+    }
+    upsert_cookie(
+        mut jar,
+        StoredCookie {
+            name: name.clone(),
+            value: value.clone(),
+            domain: move clean_dom,
+            host_only: false,
+            path: scope.path.clone(),
+            secure: true,
+            http_only: false,
+            same_site: .Lax,
+            expires_unix: .None,
+        },
+        0i64,
+    )
+}
+
+/// Ergonomic setter for a host-only cookie scoped to `url`.
+pub fn CookieJar.set_for_url(mut jar: CookieJar, url: veil.http.Url, name: str, value: str) -> () fails { veil.http.Error } {
+    if name.len() == 0u64 {
+        fail veil.http.Error.MalformedHeader
+    }
+    if has_ctl_or_semicolon(name) || has_ctl_or_semicolon(value) {
+        fail veil.http.Error.HeaderInjection
+    }
+    upsert_cookie(
+        mut jar,
+        StoredCookie {
+            name: name.clone(),
+            value: value.clone(),
+            domain: to_ascii_lower(url.host),
+            host_only: true,
+            path: "/",
+            secure: url.origin().is_https(),
+            http_only: false,
+            same_site: .Lax,
+            expires_unix: .None,
+        },
+        0i64,
+    )
+}
+
+/// Looks up the active cookie value for `name` matching `url` at `now_unix` (longest matching path wins).
+pub fn CookieJar.get(jar: CookieJar, url: veil.http.Url, name: str, now_unix: i64) -> Option<str> {
+    let is_https = url.origin().is_https()
+    let best: Option<str> = .None
+    let best_path_len = 0u64
+    for i in 0u64..jar.items.len() {
+        let c = jar.items[i]
+        if c.name != name {
+            continue
+        }
+        if c.expires_unix is .Some(exp) {
+            if exp <= now_unix {
+                continue
+            }
+        }
+        if c.secure && !is_https {
+            continue
+        }
+        if !domain_matches(url.host, c.domain, c.host_only) {
+            continue
+        }
+        if !path_matches(url.path, c.path) {
+            continue
+        }
+        if best is .None || c.path.len() > best_path_len {
+            best = .Some(c.value.clone())
+            best_path_len = c.path.len()
+        }
+    }
+    best
+}
+
+pub fn CookieJar.remove_exact(mut jar: CookieJar, name: str, domain: str, path: str) {
+    let keep: Vec<StoredCookie> = Vec.with_capacity(jar.items.len())
+    for i in 0u64..jar.items.len() {
+        let c = jar.items[i]
+        let is_target = c.name == name
+            && veil.http.ascii_eq_ignore_case_str(c.domain, domain)
+            && c.path == path
+        if !is_target {
+            keep.push(c.clone())
+        }
+    }
+    jar.items = move keep
+}
+
+pub fn CookieJar.clear(mut jar: CookieJar) {
+    jar.items = Vec.new()
+}
+
+@derive(std.Json)
+priv struct StoredCookieJson {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub host_only: bool
+    pub path: str
+    pub secure: bool
+    pub http_only: bool
+    pub same_site: str
+    pub expires_unix: Option<i64>
+}
+
+@derive(std.Json)
+priv struct CookieJarJson {
+    pub items: Vec<StoredCookieJson>
+}
+
+priv fn same_site_to_str(s: SameSite) -> str {
+    match s {
+        .Lax => "lax",
+        .Strict => "strict",
+        .NoneSite => "none",
+    }
+}
+
+priv fn same_site_from_str(s: str) -> SameSite fails { veil.http.Error } {
+    if veil.http.ascii_eq_ignore_case_str(s, "lax") { return .Lax }
+    if veil.http.ascii_eq_ignore_case_str(s, "strict") { return .Strict }
+    if veil.http.ascii_eq_ignore_case_str(s, "none") { return .NoneSite }
+    fail veil.http.Error.ProtocolError
+}
+
+pub fn CookieJar.to_json(jar: CookieJar) -> str {
+    let out: Vec<StoredCookieJson> = Vec.with_capacity(jar.items.len())
+    for i in 0u64..jar.items.len() {
+        let c = jar.items[i]
+        out.push(StoredCookieJson {
+            name: c.name.clone(),
+            value: c.value.clone(),
+            domain: c.domain.clone(),
+            host_only: c.host_only,
+            path: c.path.clone(),
+            secure: c.secure,
+            http_only: c.http_only,
+            same_site: same_site_to_str(c.same_site),
+            expires_unix: c.expires_unix,
+        })
+    }
+    std.json.encode(CookieJarJson { items: move out })
+}
+
+pub fn CookieJar.from_json(text: str) -> CookieJar fails { veil.http.Error } {
+    let dto: CookieJarJson = try {
+        std.json.decode(text)?
+    } catch {
+        _ => fail veil.http.Error.ProtocolError,
+    }
+    let items: Vec<StoredCookie> = Vec.with_capacity(dto.items.len())
+    for i in 0u64..dto.items.len() {
+        let c = dto.items[i]
+        items.push(StoredCookie {
+            name: c.name.clone(),
+            value: c.value.clone(),
+            domain: c.domain.clone(),
+            host_only: c.host_only,
+            path: c.path.clone(),
+            secure: c.secure,
+            http_only: c.http_only,
+            same_site: same_site_from_str(c.same_site)?,
+            expires_unix: c.expires_unix,
+        })
+    }
+    CookieJar { items: move items }
+}

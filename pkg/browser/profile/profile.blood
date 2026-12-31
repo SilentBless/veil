@@ -1,0 +1,382 @@
+namespace veil.browser
+
+@derive(std.Json)
+pub struct CapturedHashes {
+    pub ja3: Option<str> = .None
+    pub ja4: Option<str> = .None
+    pub akamai_h2: Option<str> = .None
+}
+
+/// Complete multi-layer browser fingerprint profile covering TLS 1.3, QUIC Transport Parameters,
+/// HTTP/2, HTTP/3, Client Hints, and stateful navigation headers.
+///
+/// Built-in presets are derived from `0x676e67/wreq-util` (`commit 841010733d62ca064b256518385d93e44e4f1ade`)
+/// and cross-checked against live macOS browser wire captures.
+pub struct Profile {
+    pub name: str
+    pub kind: ProfileKind
+    pub user_agent: str
+    pub accepts: AcceptMatrix
+    pub hints: Option<ClientHintsMeta>
+    pub send_priority_header: bool
+    pub tls: veil.tls.ClientHelloSpec
+    pub h2: veil.http.H2FingerprintSpec
+    pub h3: veil.http.H3FingerprintSpec
+    pub quic_tp: veil.quic.TransportParams
+    pub captured: CapturedHashes
+}
+
+priv const CHROME_ACCEPT_STANDARD: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+priv const CHROME_ACCEPT_JXL: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+priv const FIREFOX_SAFARI_ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+
+priv fn chrome_hints(brand_short: str, brand_full: str) -> ClientHintsMeta {
+    ClientHintsMeta {
+        sec_ch_ua: brand_short.clone(),
+        sec_ch_ua_mobile: "?0",
+        sec_ch_ua_platform: "\"macOS\"",
+        sec_ch_ua_full_version_list: brand_full.clone(),
+        sec_ch_ua_platform_version: "\"15.5.0\"",
+        sec_ch_ua_arch: "\"arm\"",
+        sec_ch_ua_bitness: "\"64\"",
+        sec_ch_ua_model: "\"\"",
+    }
+}
+
+priv fn chrome_accepts(navigate_accept: str) -> AcceptMatrix {
+    AcceptMatrix {
+        navigate: navigate_accept.clone(),
+        fetch: "*/*",
+        script: "*/*",
+        style: "text/css,*/*;q=0.1",
+        image: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        language: "en-US,en;q=0.9",
+        encoding: "gzip, deflate, br, zstd",
+    }
+}
+
+/// Chrome 151 on macOS (`v151` in `0x676e67/wreq-util/src/emulate/profile/chrome.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.chrome151() -> Profile {
+    Profile {
+        name: "chrome_151",
+        kind: .Chrome151,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+        accepts: chrome_accepts(CHROME_ACCEPT_STANDARD),
+        hints: .Some(chrome_hints(
+            "\"Not=A?Brand\";v=\"99\", \"Google Chrome\";v=\"151\", \"Chromium\";v=\"151\"",
+            "\"Not=A?Brand\";v=\"99.0.0.0\", \"Google Chrome\";v=\"151.0.0.0\", \"Chromium\";v=\"151.0.0.0\"",
+        )),
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.chrome151(),
+        h2: veil.http.H2FingerprintSpec.chrome(),
+        h3: veil.http.H3FingerprintSpec.chrome(),
+        quic_tp: veil.quic.TransportParams.chrome(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Chrome 154 on macOS (`v154` in `0x676e67/wreq-util/src/emulate/profile/chrome.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.chrome154() -> Profile {
+    Profile {
+        name: "chrome_154",
+        kind: .Chrome154,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
+        accepts: chrome_accepts(CHROME_ACCEPT_STANDARD),
+        hints: .Some(chrome_hints(
+            "\"Chromium\";v=\"154\", \"Google Chrome\";v=\"154\", \"Not A(Brand\";v=\"99\"",
+            "\"Chromium\";v=\"154.0.0.0\", \"Google Chrome\";v=\"154.0.0.0\", \"Not A(Brand\";v=\"99.0.0.0\"",
+        )),
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.chrome154(),
+        h2: veil.http.H2FingerprintSpec.chrome(),
+        h3: veil.http.H3FingerprintSpec.chrome(),
+        quic_tp: veil.quic.TransportParams.chrome(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Chrome 157 on macOS (`v157` in `0x676e67/wreq-util/src/emulate/profile/chrome.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.chrome157() -> Profile {
+    Profile {
+        name: "chrome_157",
+        kind: .Chrome157,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
+        accepts: chrome_accepts(CHROME_ACCEPT_JXL),
+        hints: .Some(chrome_hints(
+            "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\"",
+            "\"Not-A.Brand\";v=\"99.0.0.0\", \"Google Chrome\";v=\"157.0.0.0\", \"Chromium\";v=\"157.0.0.0\"",
+        )),
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.chrome157(),
+        h2: veil.http.H2FingerprintSpec.chrome(),
+        h3: veil.http.H3FingerprintSpec.chrome(),
+        quic_tp: veil.quic.TransportParams.chrome(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Latest built-in Chrome preset (`Profile.chrome157()`).
+pub fn Profile.chrome() -> Profile {
+    Profile.chrome157()
+}
+
+priv fn firefox_accepts() -> AcceptMatrix {
+    AcceptMatrix {
+        navigate: FIREFOX_SAFARI_ACCEPT,
+        fetch: "*/*",
+        script: "*/*",
+        style: "text/css,*/*;q=0.1",
+        image: "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+        language: "en-US,en;q=0.9",
+        encoding: "gzip, deflate, br, zstd",
+    }
+}
+
+/// Firefox 154 on macOS (`ff154` in `0x676e67/wreq-util/src/emulate/profile/firefox.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.firefox154() -> Profile {
+    Profile {
+        name: "firefox_154",
+        kind: .Firefox154,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:154.0) Gecko/20100101 Firefox/154.0",
+        accepts: firefox_accepts(),
+        hints: .None,
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.firefox154(),
+        h2: veil.http.H2FingerprintSpec.firefox(),
+        h3: veil.http.H3FingerprintSpec.firefox(),
+        quic_tp: veil.quic.TransportParams.firefox(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Firefox 155 on macOS (`ff155` in `0x676e67/wreq-util/src/emulate/profile/firefox.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.firefox155() -> Profile {
+    Profile {
+        name: "firefox_155",
+        kind: .Firefox155,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:155.0) Gecko/20100101 Firefox/155.0",
+        accepts: firefox_accepts(),
+        hints: .None,
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.firefox155(),
+        h2: veil.http.H2FingerprintSpec.firefox(),
+        h3: veil.http.H3FingerprintSpec.firefox(),
+        quic_tp: veil.quic.TransportParams.firefox(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Firefox 162 on macOS (`ff162` in `0x676e67/wreq-util/src/emulate/profile/firefox.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.firefox162() -> Profile {
+    Profile {
+        name: "firefox_162",
+        kind: .Firefox162,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0",
+        accepts: firefox_accepts(),
+        hints: .None,
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.firefox162(),
+        h2: veil.http.H2FingerprintSpec.firefox(),
+        h3: veil.http.H3FingerprintSpec.firefox(),
+        quic_tp: veil.quic.TransportParams.firefox(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Latest built-in Firefox preset (`Profile.firefox162()`).
+pub fn Profile.firefox() -> Profile {
+    Profile.firefox162()
+}
+
+priv fn safari_accepts(encoding: str) -> AcceptMatrix {
+    AcceptMatrix {
+        navigate: FIREFOX_SAFARI_ACCEPT,
+        fetch: "*/*",
+        script: "*/*",
+        style: "text/css,*/*;q=0.1",
+        image: "image/webp,image/avif,image/jxl,image/heic,image/heif,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+        language: "en-US,en;q=0.9",
+        encoding: encoding.clone(),
+    }
+}
+
+/// Safari 26.4 on macOS (`safari26_4` in `0x676e67/wreq-util/src/emulate/profile/safari.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.safari26_4() -> Profile {
+    Profile {
+        name: "safari_26.4",
+        kind: .Safari26_4,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15",
+        accepts: safari_accepts("gzip, deflate, br"),
+        hints: .None,
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.safari26_4(),
+        h2: veil.http.H2FingerprintSpec.safari(),
+        h3: veil.http.H3FingerprintSpec.safari(),
+        quic_tp: veil.quic.TransportParams.safari(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Safari 26.0 on macOS with post-quantum `X25519MLKEM768` (`safari26` in `0x676e67/wreq-util/src/emulate/profile/safari.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.safari26() -> Profile {
+    Profile {
+        name: "safari_26",
+        kind: .Safari26,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        accepts: safari_accepts("gzip, deflate, br"),
+        hints: .None,
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.safari26(),
+        h2: veil.http.H2FingerprintSpec.safari(),
+        h3: veil.http.H3FingerprintSpec.safari(),
+        quic_tp: veil.quic.TransportParams.safari(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Safari 27.3 on macOS with post-quantum `X25519MLKEM768` and `zstd` encoding (`safari27_3` in `0x676e67/wreq-util/src/emulate/profile/safari.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn Profile.safari27_3() -> Profile {
+    Profile {
+        name: "safari_27.3",
+        kind: .Safari27_3,
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Safari/605.1.15",
+        accepts: safari_accepts("gzip, deflate, br, zstd"),
+        hints: .None,
+        send_priority_header: true,
+        tls: veil.tls.ClientHelloSpec.safari27_3(),
+        h2: veil.http.H2FingerprintSpec.safari(),
+        h3: veil.http.H3FingerprintSpec.safari(),
+        quic_tp: veil.quic.TransportParams.safari(veil.quic.ConnectionId.empty()),
+        captured: CapturedHashes {},
+    }
+}
+
+/// Latest built-in Safari preset (`Profile.safari27_3()`).
+pub fn Profile.safari() -> Profile {
+    Profile.safari27_3()
+}
+
+priv fn pick_hint_header(nav: Option<veil.http.Headers>, fetch: Option<veil.http.Headers>, name: str) -> Option<str> {
+    if nav is .Some(h) {
+        if h.get(name) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if fetch is .Some(h) {
+        if h.get(name) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn extract_hints_from_headers(nav: Option<veil.http.Headers>, fetch: Option<veil.http.Headers>) -> Option<ClientHintsMeta> {
+    let ua = pick_hint_header(nav, fetch, "sec-ch-ua")
+    let mob = pick_hint_header(nav, fetch, "sec-ch-ua-mobile")
+    let plat = pick_hint_header(nav, fetch, "sec-ch-ua-platform")
+    let full = pick_hint_header(nav, fetch, "sec-ch-ua-full-version-list")
+    let pver = pick_hint_header(nav, fetch, "sec-ch-ua-platform-version")
+    let arch = pick_hint_header(nav, fetch, "sec-ch-ua-arch")
+    let bit = pick_hint_header(nav, fetch, "sec-ch-ua-bitness")
+    let model = pick_hint_header(nav, fetch, "sec-ch-ua-model")
+
+    let any_present = ua is .Some(_)
+        || mob is .Some(_)
+        || plat is .Some(_)
+        || full is .Some(_)
+        || pver is .Some(_)
+        || arch is .Some(_)
+        || bit is .Some(_)
+        || model is .Some(_)
+
+    if !any_present {
+        return .None
+    }
+
+    .Some(ClientHintsMeta {
+        sec_ch_ua: ua ?? "",
+        sec_ch_ua_mobile: mob ?? "?0",
+        sec_ch_ua_platform: plat ?? "\"\"",
+        sec_ch_ua_full_version_list: full ?? "",
+        sec_ch_ua_platform_version: pver ?? "\"\"",
+        sec_ch_ua_arch: arch ?? "\"\"",
+        sec_ch_ua_bitness: bit ?? "\"\"",
+        sec_ch_ua_model: model ?? "\"\"",
+    })
+}
+
+pub fn Profile.from_captured(
+    name: str,
+    nav_headers: Option<veil.http.Headers>,
+    fetch_headers: Option<veil.http.Headers>,
+    tls_obs: Option<veil.tls.ObservedClientHello>,
+    h2_obs: Option<veil.http.H2ObservedFingerprint>,
+    h3_obs: Option<veil.http.H3ObservedFingerprint>,
+    quic_tp: Option<veil.quic.TransportParams>,
+) -> Profile {
+    let p = Profile.chrome157()
+    p.name = name.clone()
+    p.kind = .Custom
+    p.captured = CapturedHashes {}
+
+    if nav_headers is .Some(nav) {
+        if nav.get("user-agent") is .Some(v) {
+            p.user_agent = v
+        }
+        if nav.get("accept") is .Some(v) {
+            p.accepts.navigate = v
+        }
+        if nav.get("accept-language") is .Some(v) {
+            p.accepts.language = v
+        }
+        if nav.get("accept-encoding") is .Some(v) {
+            p.accepts.encoding = v
+        }
+        p.send_priority_header = nav.contains("priority")
+    }
+
+    if fetch_headers is .Some(fetch) {
+        if fetch.get("accept") is .Some(v) {
+            p.accepts.fetch = v
+        }
+        if nav_headers is .None {
+            if fetch.get("user-agent") is .Some(v) {
+                p.user_agent = v
+            }
+            if fetch.get("accept-language") is .Some(v) {
+                p.accepts.language = v
+            }
+            if fetch.get("accept-encoding") is .Some(v) {
+                p.accepts.encoding = v
+            }
+        }
+        if fetch.contains("priority") {
+            p.send_priority_header = true
+        }
+    }
+
+    if nav_headers is .Some(_) || fetch_headers is .Some(_) {
+        p.hints = extract_hints_from_headers(nav_headers, fetch_headers)
+    }
+
+    if tls_obs is .Some(obs) {
+        p.captured.ja3 = .Some(veil.tls.ja3_raw_string(obs))
+        p.captured.ja4 = .Some(veil.tls.ja4_string(obs, obs.has_quic_tp))
+        p.tls = obs.to_spec()
+    }
+
+    if h2_obs is .Some(obs) {
+        p.captured.akamai_h2 = .Some(obs.akamai_string())
+        p.h2 = obs.to_spec()
+    }
+
+    if h3_obs is .Some(obs) {
+        p.h3 = obs.to_spec()
+    }
+
+    if quic_tp is .Some(tp) {
+        p.quic_tp = tp.clone()
+    }
+
+    p
+}

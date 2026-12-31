@@ -1,0 +1,104 @@
+namespace veil.http
+
+/// One part in a `multipart/form-data` payload (RFC 7578).
+pub struct MultipartPart {
+    pub name: str
+    pub filename: Option<str>
+    pub content_type: Option<str>
+    pub body: Vec<u8>
+}
+
+/// Builder for RFC 7578 `multipart/form-data` request bodies.
+pub struct MultipartForm {
+    pub boundary: str
+    pub parts: Vec<MultipartPart>
+}
+
+priv fn mp_hex_boundary(seed: [u8; 16]) -> str {
+    let digits: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let parts: Vec<str> = Vec.with_capacity(33u64)
+    parts.push("----VeilFormBoundary")
+    for i in 0u64..16u64 {
+        let b = seed[i]
+        parts.push(digits[(b >> 4).to_u64()].clone())
+        parts.push(digits[(b & 15u8).to_u64()].clone())
+    }
+    std.text.join(parts, "")
+}
+
+priv fn mp_validate_param(s: str) -> () fails { Error } {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 0x0du8 || b == 0x0au8 || b == 0x22u8 || b < 0x20u8 || b == 0x7fu8 {
+            fail Error.HeaderInjection
+        }
+    }
+}
+
+priv fn mp_validate_content_type(ct: str) -> () fails { Error } {
+    if ct.len() == 0u64 { fail Error.MalformedHeader }
+    for i in 0u64..ct.len() {
+        let b = ct.byte(i)
+        if b == 0u8 || b == 0x0du8 || b == 0x0au8 || b == 0x22u8 || b == 0x7fu8 || (b < 0x20u8 && b != 0x09u8) {
+            fail Error.HeaderInjection
+        }
+    }
+}
+
+pub fn MultipartForm.new(boundary_seed: [u8; 16]) -> MultipartForm {
+    MultipartForm {
+        boundary: mp_hex_boundary(boundary_seed),
+        parts: Vec.new()
+    }
+}
+
+pub fn MultipartForm.text_field(mut m: MultipartForm, name: str, value: str) -> () fails { Error } {
+    if name.len() == 0u64 { fail Error.MalformedHeader }
+    mp_validate_param(name)?
+    m.parts.push(MultipartPart {
+        name: name.clone(),
+        filename: .None,
+        content_type: .None,
+        body: std.bytes.of_str(value)
+    })
+}
+
+pub fn MultipartForm.file_field(mut m: MultipartForm, name: str, filename: str, content_type: str, data: [u8]) -> () fails { Error } {
+    if name.len() == 0u64 { fail Error.MalformedHeader }
+    mp_validate_param(name)?
+    mp_validate_param(filename)?
+    mp_validate_content_type(content_type)?
+    m.parts.push(MultipartPart {
+        name: name.clone(),
+        filename: .Some(filename.clone()),
+        content_type: .Some(content_type.clone()),
+        body: data.to_vec()
+    })
+}
+
+pub fn MultipartForm.content_type(m: MultipartForm) -> str {
+    "multipart/form-data; boundary=${m.boundary}"
+}
+
+pub fn MultipartForm.encode(m: MultipartForm) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..m.parts.len() {
+        let p = m.parts[i]
+        h1_put(mut out, "--${m.boundary}\r\n")
+        match p.filename {
+            .Some(fname) => h1_put(mut out, "Content-Disposition: form-data; name=\"${p.name}\"; filename=\"${fname}\"\r\n"),
+            .None => h1_put(mut out, "Content-Disposition: form-data; name=\"${p.name}\"\r\n"),
+        }
+        match p.content_type {
+            .Some(ct) => h1_put(mut out, "Content-Type: ${ct}\r\n"),
+            .None => {},
+        }
+        h1_put(mut out, "\r\n")
+        for j in 0u64..p.body.len() {
+            out.push(p.body[j])
+        }
+        h1_put(mut out, "\r\n")
+    }
+    h1_put(mut out, "--${m.boundary}--\r\n")
+    out
+}

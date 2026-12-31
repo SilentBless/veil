@@ -1,0 +1,575 @@
+namespace veil.tls
+
+pub const MAX_CONSECUTIVE_CONTROL_RECORDS: u64 = 32u64
+priv const CH_SESSION_ID_LEN_OFFSET: u64 = 38u64
+priv const ALERT_LEVEL_WARNING: u8 = 1u8
+priv const ALERT_DESC_CLOSE_NOTIFY: u8 = 0u8
+priv const ALERT_PAYLOAD_LEN: u64 = 2u64
+priv const CCS_COMPAT_PAYLOAD: u8 = 1u8
+
+struct RecordNegotiatedInfo {
+    handshake_done: bool = false
+    alpn: Option<str> = .None
+    suite: Option<CipherSuite> = .None
+    observed_ch: Option<ObservedClientHello> = .None
+    tickets: Vec<ResumptionTicket> = Vec.new()
+    resumed: bool = false
+    ech_accepted: bool = false
+    ech_retry_configs: Option<Vec<u8>> = .None
+    peer_alps_settings: Option<Vec<u8>> = .None
+    peer_ocsp: Option<veil.pki.OcspSummary> = .None
+    peer_scts: Vec<veil.pki.SctEntry> = Vec.new()
+}
+
+struct RecordState {
+    hs_rx: Option<RecordCipher> = .None
+    hs_tx: Option<RecordCipher> = .None
+    app_rx: Option<RecordCipher> = .None
+    app_tx: Option<RecordCipher> = .None
+    app_rx_secret: Option<TrafficSecret> = .None
+    app_tx_secret: Option<TrafficSecret> = .None
+    active_rx_level: EncryptionLevel = .Initial
+    rx_wire_buf: Vec<u8> = Vec.new()
+    tx_wire_buf: Vec<u8> = Vec.new()
+    app_rx_buf: Vec<u8> = Vec.new()
+    partial: Vec<u8> = Vec.new()
+    info: RecordNegotiatedInfo = RecordNegotiatedInfo {}
+    is_client: bool = false
+    sent_initial_ch: bool = false
+    peer_closed: bool = false
+    local_closed: bool = false
+    failed: bool = false
+    compatibility: bool = false
+    sent_ccs: bool = false
+    peer_max_plaintext: u64 = DEFAULT_MAX_INNER_PLAINTEXT
+    local_max_plaintext: u64 = DEFAULT_MAX_INNER_PLAINTEXT
+    control_streak: u64 = 0u64
+}
+
+fn clear_cipher(mut slot: Option<RecordCipher>) {
+    let old = move slot
+    slot = .None
+    if move old is .Some(k) {
+        k.wipe()
+    }
+}
+
+fn clear_secret(mut slot: Option<TrafficSecret>) {
+    let old = move slot
+    slot = .None
+    if move old is .Some(k) {
+        k.wipe()
+    }
+}
+
+fn RecordState.wipe(mut r: RecordState) {
+    let saved_retry = r.info.ech_retry_configs.clone()
+    clear_cipher(mut r.hs_tx)
+    clear_cipher(mut r.hs_rx)
+    clear_cipher(mut r.app_tx)
+    clear_cipher(mut r.app_rx)
+    clear_secret(mut r.app_tx_secret)
+    clear_secret(mut r.app_rx_secret)
+    for i in 0u64..r.info.tickets.len() {
+        r.info.tickets[i].wipe()
+    }
+    wipe_vec(mut r.partial)
+    wipe_vec(mut r.app_rx_buf)
+    r = RecordState { failed: true }
+    r.info.ech_retry_configs = move saved_retry
+}
+
+fn RecordState.control(mut r: RecordState) fails { Error } {
+    r.control_streak += 1u64
+    if r.control_streak > MAX_CONSECUTIVE_CONTROL_RECORDS {
+        fail Error.FloodDetected
+    }
+}
+
+fn seal_with(mut slot: Option<RecordCipher>, kind: u8, plain: [u8], mut wire: Vec<u8>) fails { Error } {
+    let old = move slot
+    slot = .None
+    let .Some(k) = move old else {
+        fail Error.InvalidState
+    }
+    try {
+        k.seal_record(kind, plain, 0u64, mut wire)?
+    } catch {
+        z => {
+            k.wipe()
+            fail z
+        },
+    }
+    slot = .Some(move k)
+}
+
+fn RecordState.emit_ccs(mut r: RecordState) fails { Error } {
+    if r.compatibility && !r.sent_ccs {
+        write_plaintext_record(
+            CONTENT_CHANGE_CIPHER_SPEC,
+            LEGACY_TLS12_VERSION,
+            [CCS_COMPAT_PAYLOAD],
+            mut r.tx_wire_buf,
+        )?
+        r.sent_ccs = true
+    }
+}
+
+fn RecordState.emit(mut r: RecordState, level: EncryptionLevel, kind: u8, plain: [u8]) fails { Error } {
+    if r.failed || r.local_closed {
+        fail Error.InvalidState
+    }
+    if level != .Initial {
+        r.emit_ccs()?
+    }
+    let limit = if level != .Initial && r.peer_max_plaintext <= MAX_RECORD_PLAINTEXT {
+        r.peer_max_plaintext - 1u64
+    } else {
+        MAX_RECORD_PLAINTEXT
+    }
+    let initial_ver = if level == .Initial && r.is_client && !r.sent_initial_ch && kind == CONTENT_HANDSHAKE {
+        r.sent_initial_ch = true
+        LEGACY_TLS10_VERSION
+    } else {
+        LEGACY_TLS12_VERSION
+    }
+    let at = 0u64
+    loop {
+        let end = if plain.len() - at > limit {
+            at + limit
+        } else {
+            plain.len()
+        }
+        match level {
+            .Initial => write_plaintext_record(kind, initial_ver, plain[at..end], mut r.tx_wire_buf)?,
+            .Handshake => seal_with(mut r.hs_tx, kind, plain[at..end], mut r.tx_wire_buf)?,
+            .Application => seal_with(mut r.app_tx, kind, plain[at..end], mut r.tx_wire_buf)?,
+        }
+        at = end
+        if at == plain.len() {
+            break
+        }
+    }
+}
+
+fn RecordState.step(mut r: RecordState, o: EngineStepOutput) fails { Error } {
+    if o.peer_record_size_limit is .Some(n) {
+        r.peer_max_plaintext = n.to_u64()
+    }
+    if o.rx_secret is .Some((level, t)) {
+        let k = RecordCipher.from_secret(t, r.local_max_plaintext)?
+        r.active_rx_level = level
+        if level == .Handshake {
+            r.hs_rx = .Some(move k)
+        } else {
+            r.app_rx = .Some(move k)
+            r.app_rx_secret = .Some(t.clone())
+        }
+    }
+    if o.tx_secret is .Some((level, t)) {
+        let k = RecordCipher.from_secret(t, r.peer_max_plaintext)?
+        if level == .Handshake {
+            r.hs_tx = .Some(move k)
+        } else {
+            r.app_tx = .Some(move k)
+            r.app_tx_secret = .Some(t.clone())
+        }
+    }
+    for chunk in o.tx {
+        if chunk.level == .Initial {
+            if chunk.bytes[0] == HS_CLIENT_HELLO {
+                r.emit_ccs()?
+            }
+            if chunk.bytes.len() > CH_SESSION_ID_LEN_OFFSET {
+                r.compatibility = chunk.bytes[CH_SESSION_ID_LEN_OFFSET] != 0u8
+            }
+        }
+        r.emit(chunk.level, CONTENT_HANDSHAKE, chunk.bytes.view_of())?
+        if chunk.level == .Initial && chunk.bytes[0] == HS_SERVER_HELLO {
+            r.emit_ccs()?
+        }
+    }
+    if o.ech_accepted {
+        r.info.ech_accepted = true
+    }
+    if o.ech_retry_configs is .Some(cfgs) {
+        r.info.ech_retry_configs = .Some(cfgs.clone())
+    }
+    if o.peer_alps_settings is .Some(alps) {
+        r.info.peer_alps_settings = .Some(alps.clone())
+    }
+    if o.peer_ocsp is .Some(ocsp) {
+        r.info.peer_ocsp = .Some(ocsp)
+    }
+    if o.peer_scts.len() != 0u64 {
+        r.info.peer_scts = o.peer_scts.clone()
+    }
+    if o.handshake_complete {
+        r.control_streak = 0u64
+        r.info.handshake_done = true
+        r.info.resumed = o.resumed_psk
+        clear_cipher(mut r.hs_tx)
+        clear_cipher(mut r.hs_rx)
+    }
+    if o.negotiated_alpn is .Some(a) {
+        r.info.alpn = .Some(a.clone())
+    }
+    if o.negotiated_suite is .Some(s) {
+        r.info.suite = .Some(s)
+    }
+    if o.observed_client_hello is .Some(ch) {
+        r.info.observed_ch = .Some(ch.clone())
+    }
+    for t in o.new_tickets {
+        r.info.tickets.push(t.clone())
+    }
+}
+
+fn rotate_record_keys(
+    mut secret: Option<TrafficSecret>,
+    mut slot: Option<RecordCipher>,
+    limit: u64,
+) fails { Error } {
+    let .Some(current) = secret else {
+        fail Error.InvalidState
+    }
+    let next = current.next_tls_generation()?
+    let k = RecordCipher.from_secret(next, limit)?
+    clear_cipher(mut slot)
+    clear_secret(mut secret)
+    slot = .Some(move k)
+    secret = .Some(move next)
+}
+
+fn RecordState.update(mut r: RecordState, request: bool) fails { Error } {
+    if !r.info.handshake_done {
+        fail Error.InvalidState
+    }
+    let body = encode_key_update(KeyUpdateMsg { request_update: request })
+    let msg = frame_bytes(HS_KEY_UPDATE, body.view_of())?
+    r.emit(.Application, CONTENT_HANDSHAKE, msg.view_of())?
+    rotate_record_keys(mut r.app_tx_secret, mut r.app_tx, r.peer_max_plaintext)?
+}
+
+fn RecordState.close(mut r: RecordState) fails { Error } {
+    if !r.info.handshake_done {
+        fail Error.InvalidState
+    }
+    r.emit(.Application, CONTENT_ALERT, [ALERT_LEVEL_WARNING, ALERT_DESC_CLOSE_NOTIFY])?
+    r.local_closed = true
+}
+
+fn RecordState.next_record(mut r: RecordState, bytes: [u8], mut at: u64) -> Option<Vec<u8>> fails { Error } {
+    while r.rx_wire_buf.len() < RECORD_HEADER_LEN && at < bytes.len() {
+        r.rx_wire_buf.push(bytes[at])
+        at += 1u64
+    }
+    if r.rx_wire_buf.len() < RECORD_HEADER_LEN {
+        return .None
+    }
+    let n = (r.rx_wire_buf[3].to_u64() << 8) | r.rx_wire_buf[4].to_u64()
+    let encrypted = r.rx_wire_buf[0] == CONTENT_APPLICATION_DATA
+    let limit = if encrypted {
+        MAX_RECORD_CIPHERTEXT
+    } else {
+        MAX_RECORD_PLAINTEXT
+    }
+    if n > limit {
+        fail Error.ProtocolAlert { alert: .RecordOverflow }
+    }
+    while r.rx_wire_buf.len() < n + RECORD_HEADER_LEN && at < bytes.len() {
+        r.rx_wire_buf.push(bytes[at])
+        at += 1u64
+    }
+    if r.rx_wire_buf.len() < n + RECORD_HEADER_LEN {
+        return .None
+    }
+    let record = move r.rx_wire_buf
+    r.rx_wire_buf = Vec.new()
+    .Some(move record)
+}
+
+fn open_with(mut slot: Option<RecordCipher>, hdr: [u8; 5], body: [u8]) -> (u8, Vec<u8>) fails { Error } {
+    let old = move slot
+    slot = .None
+    let .Some(k) = move old else {
+        fail unexpected()
+    }
+    let decoded = try {
+        k.open_record(hdr, body)?
+    } catch {
+        z => {
+            k.wipe()
+            fail z
+        },
+    }
+    slot = .Some(move k)
+    decoded
+}
+
+fn RecordState.decode(mut r: RecordState, wire: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let outer = wire[0]
+    let body = wire[RECORD_HEADER_LEN..wire.len()]
+    let kind = outer
+    let data: Vec<u8> = Vec.new()
+    if outer == CONTENT_CHANGE_CIPHER_SPEC {
+        if r.info.handshake_done || !body.eq([CCS_COMPAT_PAYLOAD]) {
+            fail unexpected()
+        }
+        r.control()?
+        return .None
+    }
+    if outer == CONTENT_APPLICATION_DATA {
+        let hdr = [outer, wire[1], wire[2], wire[3], wire[4]]
+        let (inner, plain) = if r.active_rx_level == .Application {
+            open_with(mut r.app_rx, hdr, body)?
+        } else {
+            open_with(mut r.hs_rx, hdr, body)?
+        }
+        kind = inner
+        data = move plain
+    } else {
+        if r.active_rx_level != .Initial {
+            fail unexpected()
+        }
+        data = body.to_vec()
+    }
+    if kind == CONTENT_HANDSHAKE {
+        if data.len() == 0u64 {
+            fail unexpected()
+        }
+        return .Some(move data)
+    }
+    if kind == CONTENT_ALERT {
+        if data.len() != ALERT_PAYLOAD_LEN {
+            fail Error.ProtocolAlert { alert: .DecodeError }
+        }
+        let alert = Alert.from_code(data[1])
+        if alert != .CloseNotify {
+            fail Error.PeerAlert { alert }
+        }
+        r.peer_closed = true
+    } else if kind == CONTENT_APPLICATION_DATA && r.info.handshake_done && r.partial.len() == 0u64 {
+        if data.len() == 0u64 {
+            r.control()?
+        } else {
+            r.control_streak = 0u64
+            for b in data {
+                r.app_rx_buf.push(b)
+            }
+        }
+    } else {
+        fail unexpected()
+    }
+    .None
+}
+
+fn RecordState.receive_update(mut r: RecordState, wire: [u8]) fails { Error } {
+    let msg = decode_key_update(wire[4..wire.len()])?
+    r.control()?
+    rotate_record_keys(mut r.app_rx_secret, mut r.app_rx, r.local_max_plaintext)?
+    if msg.request_update {
+        r.update(false)?
+    }
+}
+
+fn RecordState.take_tx(mut r: RecordState) -> Vec<u8> {
+    let out = move r.tx_wire_buf
+    r.tx_wire_buf = Vec.new()
+    out
+}
+
+fn RecordState.write_app(mut r: RecordState, plain: [u8]) fails { Error } {
+    if !r.info.handshake_done {
+        fail Error.InvalidState
+    }
+    r.emit(.Application, CONTENT_APPLICATION_DATA, plain)?
+}
+
+fn RecordState.take_app(mut r: RecordState) -> Vec<u8> {
+    let out = move r.app_rx_buf
+    r.app_rx_buf = Vec.new()
+    out
+}
+
+fn RecordState.validate_boundary(msg_tag: u8, pos: u64, total: u64) fails { Error } {
+    if (msg_tag == HS_FINISHED || msg_tag == HS_KEY_UPDATE) && pos != total {
+        fail unexpected()
+    }
+}
+
+pub struct ClientConnection {
+    engine: ClientEngine
+    records: RecordState
+}
+
+pub struct ServerConnection {
+    engine: ServerEngine
+    records: RecordState
+}
+
+pub fn ClientConnection.connect(cfg: ClientConfig, rand: ClientRandomMaterial) -> ClientConnection fails { Error } {
+    let (engine, out) = ClientEngine.start(cfg, rand)?
+    let records = RecordState { is_client: true }
+    if cfg.spec.record_size_limit is .Some(n) {
+        records.local_max_plaintext = n.to_u64()
+    }
+    records.step(out)?
+    ClientConnection {
+        engine: move engine,
+        records: move records,
+    }
+}
+
+pub fn ServerConnection.accept(cfg: ServerConfig, rand: ServerRandomMaterial) -> ServerConnection {
+    ServerConnection {
+        engine: ServerEngine.new(cfg, rand),
+        records: RecordState {},
+    }
+}
+
+pub fn ServerConnection.issue_session_ticket(mut c: ServerConnection, lifetime_sec: u32) fails { Error } {
+    let msg = c.engine.issue_new_session_ticket(lifetime_sec)?
+    c.records.emit(.Application, CONTENT_HANDSHAKE, msg.view_of())?
+}
+
+pub fn ClientConnection.take_new_tickets(mut c: ClientConnection) -> Vec<ResumptionTicket> {
+    let out = move c.records.info.tickets
+    c.records.info.tickets = Vec.new()
+    out
+}
+
+pub fn ServerConnection.observed_client_hello(c: ServerConnection) -> Option<ObservedClientHello> {
+    c.records.info.observed_ch.clone()
+}
+
+pub fn ClientConnection.feed_network(mut c: ClientConnection, bytes: [u8]) fails { Error } {
+    if c.records.failed {
+        fail Error.InvalidState
+    }
+    let at = 0u64
+    try {
+        while at < bytes.len() && !c.records.peer_closed {
+            let .Some(record) = c.records.next_record(bytes, mut at)? else {
+                break
+            }
+            let .Some(data) = c.records.decode(record.view_of())? else {
+                continue
+            }
+            let pos = 0u64
+            while pos < data.len() {
+                let .Some(msg) = next_fragment(mut c.records.partial, data.view_of(), mut pos) else {
+                    break
+                }
+                let level = c.records.active_rx_level
+                RecordState.validate_boundary(msg[0], pos, data.len())?
+                if level == .Application && msg[0] == HS_KEY_UPDATE {
+                    c.records.receive_update(msg.view_of())?
+                } else {
+                    let o = c.engine.feed(level, msg.view_of())?
+                    c.records.step(o)?
+                    if c.records.active_rx_level != level && pos != data.len() {
+                        fail unexpected()
+                    }
+                }
+            }
+        }
+    } catch {
+        z => {
+            let retry_cfgs: Option<Vec<u8>> = match c.engine.ech_retry_configs() {
+                .Some(cfgs) => .Some(cfgs),
+                .None => c.records.info.ech_retry_configs.clone(),
+            }
+            c.wipe()
+            c.records.info.ech_retry_configs = move retry_cfgs
+            fail z
+        },
+    }
+}
+
+pub fn ServerConnection.feed_network(mut c: ServerConnection, bytes: [u8]) fails { Error } {
+    if c.records.failed {
+        fail Error.InvalidState
+    }
+    let at = 0u64
+    try {
+        while at < bytes.len() && !c.records.peer_closed {
+            let .Some(record) = c.records.next_record(bytes, mut at)? else {
+                break
+            }
+            let .Some(data) = c.records.decode(record.view_of())? else {
+                continue
+            }
+            let pos = 0u64
+            while pos < data.len() {
+                let .Some(msg) = next_fragment(mut c.records.partial, data.view_of(), mut pos) else {
+                    break
+                }
+                let level = c.records.active_rx_level
+                RecordState.validate_boundary(msg[0], pos, data.len())?
+                if level == .Application && msg[0] == HS_KEY_UPDATE {
+                    c.records.receive_update(msg.view_of())?
+                } else {
+                    let o = c.engine.feed(level, msg.view_of())?
+                    c.records.step(o)?
+                    if c.records.active_rx_level != level && pos != data.len() {
+                        fail unexpected()
+                    }
+                }
+            }
+        }
+    } catch {
+        z => {
+            c.wipe()
+            fail z
+        },
+    }
+}
+
+pub fn ClientConnection.take_network_tx(mut c: ClientConnection) -> Vec<u8> { c.records.take_tx() }
+pub fn ServerConnection.take_network_tx(mut c: ServerConnection) -> Vec<u8> { c.records.take_tx() }
+
+pub fn ClientConnection.write_app_data(mut c: ClientConnection, plain: [u8]) fails { Error } { c.records.write_app(plain)? }
+pub fn ServerConnection.write_app_data(mut c: ServerConnection, plain: [u8]) fails { Error } { c.records.write_app(plain)? }
+
+pub fn ClientConnection.take_app_data(mut c: ClientConnection) -> Vec<u8> { c.records.take_app() }
+pub fn ServerConnection.take_app_data(mut c: ServerConnection) -> Vec<u8> { c.records.take_app() }
+
+pub fn ClientConnection.send_key_update(mut c: ClientConnection, request_peer_update: bool) fails { Error } { c.records.update(request_peer_update)? }
+pub fn ServerConnection.send_key_update(mut c: ServerConnection, request_peer_update: bool) fails { Error } { c.records.update(request_peer_update)? }
+
+pub fn ClientConnection.send_close_notify(mut c: ClientConnection) fails { Error } { c.records.close()? }
+pub fn ServerConnection.send_close_notify(mut c: ServerConnection) fails { Error } { c.records.close()? }
+
+pub fn ClientConnection.is_handshake_complete(c: ClientConnection) -> bool { c.records.info.handshake_done }
+pub fn ServerConnection.is_handshake_complete(c: ServerConnection) -> bool { c.records.info.handshake_done }
+
+pub fn ClientConnection.negotiated_alpn(c: ClientConnection) -> Option<str> { c.records.info.alpn.clone() }
+pub fn ServerConnection.negotiated_alpn(c: ServerConnection) -> Option<str> { c.records.info.alpn.clone() }
+
+pub fn ClientConnection.negotiated_suite(c: ClientConnection) -> Option<CipherSuite> { c.records.info.suite }
+pub fn ServerConnection.negotiated_suite(c: ServerConnection) -> Option<CipherSuite> { c.records.info.suite }
+
+pub fn ClientConnection.is_resumed(c: ClientConnection) -> bool { c.records.info.resumed }
+pub fn ServerConnection.is_resumed(c: ServerConnection) -> bool { c.records.info.resumed }
+
+pub fn ClientConnection.is_ech_accepted(c: ClientConnection) -> bool { c.records.info.ech_accepted }
+pub fn ServerConnection.is_ech_accepted(c: ServerConnection) -> bool { c.records.info.ech_accepted }
+
+pub fn ClientConnection.ech_retry_configs(c: ClientConnection) -> Option<Vec<u8>> { c.records.info.ech_retry_configs.clone() }
+pub fn ClientConnection.peer_alps_settings(c: ClientConnection) -> Option<Vec<u8>> { c.records.info.peer_alps_settings.clone() }
+pub fn ClientConnection.peer_ocsp(c: ClientConnection) -> Option<veil.pki.OcspSummary> { c.records.info.peer_ocsp }
+pub fn ClientConnection.peer_scts(c: ClientConnection) -> Vec<veil.pki.SctEntry> { c.records.info.peer_scts.clone() }
+
+pub fn ClientConnection.is_peer_closed(c: ClientConnection) -> bool { c.records.peer_closed }
+pub fn ServerConnection.is_peer_closed(c: ServerConnection) -> bool { c.records.peer_closed }
+
+pub fn ClientConnection.wipe(mut c: ClientConnection) {
+    c.engine.wipe()
+    c.records.wipe()
+}
+
+pub fn ServerConnection.wipe(mut c: ServerConnection) {
+    c.engine.wipe()
+    c.records.wipe()
+}

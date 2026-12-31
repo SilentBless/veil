@@ -1,0 +1,424 @@
+namespace tests.http
+
+priv fn h12_request(path: str) -> veil.http.RequestHead {
+    veil.http.RequestHead {
+        method: .Get,
+        scheme: "https",
+        authority: "www.example.com",
+        path: path.clone(),
+        headers: veil.http.Headers.new()
+    }
+}
+
+priv fn h12_response(n: u16) -> veil.http.ResponseHead {
+    veil.http.ResponseHead { status: n, reason: "OK", headers: veil.http.Headers.new() }
+}
+
+priv fn h12_hpack_error(wire: [u8]) -> bool {
+    let dec = veil.http.HpackDecoder.new(4096u64)
+    try {
+        let _ = dec.decode(wire, 4096u64)?
+        false
+    } catch {
+        e => e == veil.http.Error.HpackDecodeFailed
+    }
+}
+
+priv fn h12_push_u32_be(mut out: Vec<u8>, n: u32) {
+    out.push(((n >> 24) & 255u32).to_u8())
+    out.push(((n >> 16) & 255u32).to_u8())
+    out.push(((n >> 8) & 255u32).to_u8())
+    out.push((n & 255u32).to_u8())
+}
+
+priv fn h12_frame(mut out: Vec<u8>, typ: u8, flags: u8, id: u32, payload: [u8]) {
+    let n = payload.len()
+    out.push(((n >> 16) & 255u64).to_u8())
+    out.push(((n >> 8) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+    out.push(typ)
+    out.push(flags)
+    h12_push_u32_be(mut out, id)
+    for i in 0u64..n { out.push(payload[i]) }
+}
+
+priv fn h12_read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1u64].to_u32() << 16) | (b[at + 2u64].to_u32() << 8) | b[at + 3u64].to_u32()
+}
+
+test "RFC 7541 C.4.1 request and Huffman authority" {
+    let wire: [u8; 17] = [130, 134, 132, 65, 140, 241, 227, 194, 229, 242, 58, 107, 160, 171, 144, 244, 255]
+    let dec = veil.http.HpackDecoder.new(4096u64)
+    let fields = dec.decode(wire, 4096u64)?
+    assert fields.len() == 4u64
+    assert fields.items[3].name == ":authority"
+    assert fields.items[3].value == "www.example.com"
+    let enc = veil.http.HpackEncoder.new(4096u64, true)
+    let b: Vec<u8> = Vec.new()
+    enc.encode(fields, mut b)
+    assert b.len() == 17u64
+    for i in 0u64..wire.len() {
+        assert b[i] == wire[i]
+    }
+    let later = dec.decode([190u8], 4096u64)?
+    assert later.items[0].value == "www.example.com"
+}
+
+test "RFC 7541 literals and invalid Huffman terminators" {
+    let dec = veil.http.HpackDecoder.new(4096u64)
+    let fields = dec.decode([4u8, 12u8, 47, 115, 97, 109, 112, 108, 101, 47, 112, 97, 116, 104], 4096u64)?
+    assert fields.items[0].name == ":path"
+    assert fields.items[0].value == "/sample/path"
+    assert h12_hpack_error([1u8, 129, 255])
+    assert h12_hpack_error([1u8, 129, 24])
+    assert h12_hpack_error([1u8, 132, 255, 255, 255, 255])
+    assert h12_hpack_error([130u8, 32])
+    assert h12_hpack_error([128u8])
+}
+
+test "HPACK size updates evict oldest and secrets stay unindexed" {
+    let dec = veil.http.HpackDecoder.new(4096u64)
+    let first = dec.decode([63u8, 4, 64, 1, 97, 1, 98, 64, 1, 99, 1, 100, 190], 4096u64)?
+    assert first.items[2].name == "c"
+    let evicted = try {
+        let _ = dec.decode([191u8], 4096u64)?
+        false
+    } catch { e => e == veil.http.Error.HpackDecodeFailed }
+    assert evicted
+    let names: [str; 3] = ["authorization", "cookie", "proxy-authorization"]
+    for i in 0u64..3u64 {
+        let enc = veil.http.HpackEncoder.new(4096u64, false)
+        let h = veil.http.Headers.new()
+        h.append(names[i], "")?
+        let b: Vec<u8> = Vec.new()
+        enc.encode(h, mut b)
+        assert (b[0] & 240u8) == 16u8
+    }
+}
+
+test "HTTP one preserves header order and delimits pipelined chunked messages" {
+    let h = h12_request("/item")
+    h.headers.append("X-b", "two")?
+    h.headers.append("hOSt", "www.example.com")?
+    h.headers.append("Transfer-Encoding", "chunked")?
+    let b: Vec<u8> = Vec.new()
+    veil.http.encode_h1_request(h, [97u8, 98, 99], mut b)?
+    assert veil.http.slice_eq_str(b.view_of(), "GET /item HTTP/1.1\r\nX-b: two\r\nhOSt: www.example.com\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+    let consumed = b.len()
+    veil.http.encode_h1_request(h12_request("/two"), [], mut b)?
+    let decoded = veil.http.decode_h1_request(b.view_of(), 1024u64, 16u64)?
+    assert decoded.keep_alive
+    assert decoded.consumed == consumed
+    assert veil.http.slice_eq_str(decoded.body.view_of(), "abc")
+    let tail = veil.http.decode_h1_request(b[consumed..b.len()], 1024u64, 16u64)?
+    assert tail.head.path == "/two"
+}
+
+test "HTTP one rejects ambiguous framing and invalid field delimiters" {
+    let cases: [str; 6] = [
+        "Content-Length: 1\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: chunked\r\nContent-Length: 1",
+        "Content-Length: 3\r\nContent-Length: 2",
+        "Content-Length: +7",
+        "X: ok\nX: new",
+        "X: ok\rX: new"
+    ]
+    for i in 0u64..cases.len() {
+        let b = std.bytes.of_str("GET / HTTP/1.1\r\nHost: local\r\n${cases[i]}\r\n\r\n")
+        let rejected = try {
+            let _ = veil.http.decode_h1_request(b.view_of(), 1024u64, 16u64)?
+            false
+        } catch {
+            e => e == veil.http.Error.SmugglingDetected
+        }
+        assert rejected
+    }
+}
+
+test "HTTP one close delimited bodies require EOF and HEAD has no payload" {
+    let b = std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nhello")
+    let pending = try {
+        let _ = veil.http.decode_h1_response(b.view_of(), .Get, 512u64, 16u64)?
+        false
+    } catch {
+        e => e == veil.http.Error.NeedMore
+    }
+    assert pending
+    let final = veil.http.decode_h1_response_at_eof(b.view_of(), .Get, 512u64, 16u64)?
+    assert !final.keep_alive
+    assert veil.http.slice_eq_str(final.body.view_of(), "hello")
+    let head = veil.http.decode_h1_response(b.view_of(), .Head, 512u64, 0u64)?
+    assert head.consumed + 5u64 == b.len()
+}
+
+test "HTTP two stream identifiers separate interleaved request and response bodies" {
+    let c = veil.http.Http2Connection.new_client(veil.http.H2FingerprintSpec.chrome())
+    let s = veil.http.Http2Connection.new_server()
+    assert c.can_open_stream()
+    assert !s.can_open_stream()
+    let a = c.open_request(h12_request("/one"), [], false)?
+    let b = c.open_request(h12_request("/two"), [2u8], true)?
+    c.send_data(a, [1u8], true)?
+    let wire = c.take_tx()
+    let requests = 0u64
+    for i in 0u64..wire.len() {
+        let ev = s.feed(wire[i..(i + 1u64)])?
+        for j in 0u64..ev.len() {
+            match ev[j] {
+                .RequestReceived { stream_id, head, body } => {
+                    if requests == 0u64 {
+                        assert stream_id == b
+                        assert head.path == "/two"
+                        assert body[0] == 2u8
+                    } else {
+                        assert stream_id == a
+                        assert body[0] == 1u8
+                    }
+                    requests += 1u64
+                },
+                _ => {}
+            }
+        }
+    }
+    assert requests == 2u64
+    s.send_response(b, h12_response(200), [98u8])?
+    s.send_response(a, h12_response(201), [97u8])?
+    let rx = s.take_tx()
+    let received = c.feed(rx.view_of())?
+    let seen = 0u64
+    for i in 0u64..received.len() {
+        match received[i] {
+            .ResponseReceived { stream_id, head, body } => {
+                if stream_id == b {
+                    assert head.status == 200u16
+                    assert body[0] == 98u8
+                } else {
+                    assert stream_id == a
+                    assert head.status == 201u16
+                    assert body[0] == 97u8
+                }
+                seen += 1u64
+            },
+            _ => {}
+        }
+    }
+    assert seen == 2u64
+}
+
+test "HTTP two observation reflects ordered settings window priority and request fields" {
+    let specs: [veil.http.H2FingerprintSpec; 3] = [
+        veil.http.H2FingerprintSpec.chrome(),
+        veil.http.H2FingerprintSpec.safari(),
+        veil.http.H2FingerprintSpec.firefox(),
+    ]
+    let strings: [str; 3] = [
+        "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
+        "2:0;3:100;4:2097152;9:1|10420225|0|m,s,a,p",
+        "1:65536;2:0;4:131072;5:16384|12517377|0|m,p,a,s",
+    ]
+    for i in 0u64..3u64 {
+        let s = veil.http.Http2Connection.new_server()
+        let c = veil.http.Http2Connection.new_client(specs[i])
+        let sid = c.open_request(h12_request("/"), [], true)?
+        if i == 2u64 {
+            assert sid == 3u32
+        } else {
+            assert sid == 1u32
+        }
+        let wire = c.take_tx()
+        let _ = s.feed(wire.view_of())?
+        match s.observed_fingerprint() {
+            .Some(o) => {
+                assert o.akamai_string() == strings[i]
+                assert o.to_spec().akamai_string() == strings[i]
+                assert o.first_stream_id == sid
+                if i == 0u64 {
+                    assert o.headers_priority is .Some(veil.http.H2PrioritySpec { exclusive: true, stream_dep: 0u32, weight: 255u8 })
+                } else if i == 1u64 {
+                    assert o.headers_priority is .None
+                } else {
+                    assert o.headers_priority is .Some(veil.http.H2PrioritySpec { exclusive: false, stream_dep: 0u32, weight: 41u8 })
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "HPACK arbitrary octets and never-indexed fields survive forwarding" {
+    let source: [u8; 6] = [16, 1, 120, 2, 255, 0]
+    let dec = veil.http.HpackDecoder.new(4096u64)
+    let fields = dec.decode_fields(source, 128u64)?
+    assert fields[0].never_indexed
+    let enc = veil.http.HpackEncoder.new(4096u64, true)
+    let b: Vec<u8> = Vec.new()
+    enc.encode_fields(fields.view_of(), mut b)
+    let dest = dec.decode_fields(b.view_of(), 128u64)?
+    assert dest[0].never_indexed
+    assert dest[0].value[0] == 255u8
+    assert dest[0].value[1] == 0u8
+}
+
+test "HTTP two flow control resumes outstanding uploads and echoes PING" {
+    let c = veil.http.Http2Connection.new_client(veil.http.H2FingerprintSpec.chrome())
+    let s = veil.http.Http2Connection.new_server()
+    let input = Vec.filled(70000u64, 42u8)
+    let id = c.open_request(h12_request("/upload"), input.view_of(), true)?
+    let first = c.take_tx()
+    let early = s.feed(first.view_of())?
+    assert early.len() == 0u64
+    let credit = s.take_tx()
+    let _ = c.feed(credit.view_of())?
+    let rest = c.take_tx()
+    let completed = s.feed(rest.view_of())?
+    let finished = false
+    for i in 0u64..completed.len() {
+        match completed[i] {
+            .RequestReceived { stream_id, head, body } => {
+                assert stream_id == id
+                assert head.path == "/upload"
+                assert std.bytes.eq(body.view_of(), input.view_of())
+                finished = true
+            },
+            _ => {}
+        }
+    }
+    assert finished
+    let _ = s.take_tx()
+    let ping: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let _ = s.feed(ping)?
+    let pong = s.take_tx()
+    assert pong.len() == 17u64
+    assert pong[3] == 6u8
+    assert pong[4] == 1u8
+    assert std.bytes.eq(pong[9..17], ping[9..17])
+}
+
+test "HTTP one enforces chunk body limits without swallowing incomplete input" {
+    let b = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3;x=\"abc\"\r\nfoo\r\n0\r\nX-Checksum: yes\r\n\r\n")
+    let over = try {
+        let _ = veil.http.decode_h1_response(b.view_of(), .Get, 256u64, 2u64)?
+        false
+    } catch { e => e == veil.http.Error.BodyTooLarge }
+    assert over
+    for i in 0u64..b.len() {
+        let partial = try {
+            let _ = veil.http.decode_h1_response(b[0..i], .Get, 256u64, 3u64)?
+            false
+        } catch { e => e == veil.http.Error.NeedMore }
+        assert partial
+    }
+    let complete = veil.http.decode_h1_response(b.view_of(), .Get, 256u64, 3u64)?
+    assert !complete.keep_alive
+    assert veil.http.slice_eq_str(complete.body.view_of(), "foo")
+    let response = h12_response(200)
+    response.headers.append("Content-Length", "3")?
+    let wire: Vec<u8> = Vec.new()
+    veil.http.encode_h1_response_for_method(response, .Head, [], mut wire)?
+    let head = veil.http.decode_h1_response(wire.view_of(), .Head, 256u64, 0u64)?
+    assert head.body.is_empty()
+    assert head.consumed == wire.len()
+}
+
+test "HTTP two receive budgets reject rapid reset and continuation flood" {
+    let c = veil.http.Http2Connection.new_client(veil.http.H2FingerprintSpec.chrome())
+    let s = veil.http.Http2Connection.new_server()
+    for _ in 0u64..64u64 {
+        let id = c.open_request(h12_request("/"), [], false)?
+        let wire = c.take_tx()
+        let _ = s.feed(wire.view_of())?
+        let _ = s.take_tx()
+        let rst: Vec<u8> = Vec.new()
+        h12_frame(mut rst, 3u8, 0u8, id, [0u8, 0, 0, 8])
+        let _ = s.feed(rst.view_of())?
+    }
+    let final_id = c.open_request(h12_request("/"), [], false)?
+    let final_wire = c.take_tx()
+    let _ = s.feed(final_wire.view_of())?
+    let _ = s.take_tx()
+    let wire_reset: Vec<u8> = Vec.new()
+    h12_frame(mut wire_reset, 3u8, 0u8, final_id, [0u8, 0, 0, 8])
+    let reset = try {
+        let _ = s.feed(wire_reset.view_of())?
+        false
+    } catch {
+        e => e == veil.http.Error.RapidResetDetected
+    }
+    assert reset
+    let goaway = s.take_tx()
+    assert goaway[3] == 7u8
+    assert h12_read_u32_be(goaway.view_of(), 13u64) == 11u32
+
+    let s2 = veil.http.Http2Connection.new_server()
+    let flood: Vec<u8> = Vec.new()
+    let preface = std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    for i in 0u64..preface.len() { flood.push(preface[i]) }
+    h12_frame(mut flood, 4u8, 0u8, 0u32, b"")
+    h12_frame(mut flood, 1u8, 0u8, 1u32, b"")
+    for _ in 0u64..8u64 {
+        h12_frame(mut flood, 9u8, 0u8, 1u32, b"")
+    }
+    let _ = s2.feed(flood.view_of())?
+    let excess_frame: Vec<u8> = Vec.new()
+    h12_frame(mut excess_frame, 9u8, 0u8, 1u32, b"")
+    let excess = try {
+        let _ = s2.feed(excess_frame.view_of())?
+        false
+    } catch {
+        e => e == veil.http.Error.ContinuationFloodDetected
+    }
+    assert excess
+}
+
+test "MultipartForm encodes text and file parts and rejects header injection" {
+    let seed: [u8; 16] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]
+    let form = veil.http.MultipartForm.new(seed)
+    assert form.content_type() == "multipart/form-data; boundary=----VeilFormBoundary0123456789abcdef1032547698badcfe"
+    form.text_field("user", "alice")?
+    form.file_field("avatar", "pic.png", "image/png", b"\x89PNG")?
+    let encoded = form.encode()
+    let expected = b"------VeilFormBoundary0123456789abcdef1032547698badcfe\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nalice\r\n------VeilFormBoundary0123456789abcdef1032547698badcfe\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n------VeilFormBoundary0123456789abcdef1032547698badcfe--\r\n"
+    assert std.bytes.eq(encoded.view_of(), expected)
+
+    assert (try form.text_field("bad\r\nX-Injected: 1", "v")) is .Err(.HeaderInjection)
+    assert (try form.text_field("bad\"name", "v")) is .Err(.HeaderInjection)
+    assert (try form.file_field("f", "bad\nname.txt", "text/plain", b"x")) is .Err(.HeaderInjection)
+    assert (try form.file_field("f", "ok.txt", "text/plain\r\nX-Evil: 1", b"x")) is .Err(.HeaderInjection)
+}
+
+test "decode_body_auto handles identity, gzip, deflate, brotli, and zstd Content-Encoding" {
+    let zstd_wire = b"\x28\xb5\x2f\xfd\x04\x58\xf5\x00\x00\xb8\x76\x65\x69\x6c\x2d\x68\x74\x74\x70\x2d\x7a\x73\x74\x64\x2d\x70\x61\x79\x6c\x6f\x61\x64\x2d\x01\x00\x3d\x4a\xcd\x26\x36\x6f\xa5\x35"
+    let expected = b"veil-http-zstd-payload-veil-http-zstd-payload-veil-http-zstd-payload-veil-http-zstd-payload-veil-http-zstd-payload-veil-http-zstd-payload-veil-http-zstd-payload-veil-http-zstd-payload-"
+
+    let zstd_headers = veil.http.Headers.new()
+    zstd_headers.append("Content-Encoding", "zstd")?
+    let zstd_out = veil.http.decode_body_auto(zstd_headers, zstd_wire, 1024u64)?
+    assert std.bytes.eq(zstd_out.view_of(), expected)
+    assert (try veil.http.decode_body_auto(zstd_headers, zstd_wire, 32u64)) is .Err(.DecompressionFailed)
+
+    let plain_headers = veil.http.Headers.new()
+    let plain_out = veil.http.decode_body_auto(plain_headers, b"raw-body", 64u64)?
+    assert std.bytes.eq(plain_out.view_of(), b"raw-body")
+
+    let gzip_headers = veil.http.Headers.new()
+    gzip_headers.append("Content-Encoding", "gzip")?
+    let gzip_wire = veil.http.compress_body(.Gzip, expected)?
+    let gzip_out = veil.http.decode_body_auto(gzip_headers, gzip_wire.view_of(), 1024u64)?
+    assert std.bytes.eq(gzip_out.view_of(), expected)
+
+    let deflate_headers = veil.http.Headers.new()
+    deflate_headers.append("Content-Encoding", "deflate")?
+    let deflate_wire = veil.http.compress_body(.Deflate, expected)?
+    let deflate_out = veil.http.decode_body_auto(deflate_headers, deflate_wire.view_of(), 1024u64)?
+    assert std.bytes.eq(deflate_out.view_of(), expected)
+
+    let br_headers = veil.http.Headers.new()
+    br_headers.append("Content-Encoding", "br")?
+    let br_wire = veil.http.compress_body(.Brotli, expected)?
+    let br_out = veil.http.decode_body_auto(br_headers, br_wire.view_of(), 1024u64)?
+    assert std.bytes.eq(br_out.view_of(), expected)
+
+    let unknown_headers = veil.http.Headers.new()
+    unknown_headers.append("Content-Encoding", "lz4")?
+    assert (try veil.http.decode_body_auto(unknown_headers, b"abc", 64u64)) is .Err(.DecompressionFailed)
+}

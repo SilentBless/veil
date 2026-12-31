@@ -1,0 +1,129 @@
+namespace veil.tls
+
+/// RFC 8446 Section 4.4.1 Handshake Type `message_hash` (`254`).
+pub const HANDSHAKE_TYPE_MESSAGE_HASH: u8 = 254u8
+
+enum TranscriptInner {
+    Sha256(signet.hash.Sha256)
+    Sha384(signet.hash.Sha384)
+}
+
+/// Streaming TLS 1.3 transcript hash supporting SHA-256, SHA-384, and HRR `message_hash` rollover.
+pub struct Transcript {
+    inner: TranscriptInner
+}
+
+pub fn Transcript.new(alg: signet.hash.Algorithm) -> Transcript fails { Error } {
+    match alg {
+        .Sha256 => Transcript { inner: .Sha256(signet.hash.Sha256.new()) },
+        .Sha384 => Transcript { inner: .Sha384(signet.hash.Sha384.new()) },
+        _ => fail Error.CryptoFailure,
+    }
+}
+
+pub fn Transcript.for_suite(suite: CipherSuite) -> Transcript {
+    match suite {
+        .Aes256GcmSha384 => Transcript { inner: .Sha384(signet.hash.Sha384.new()) },
+        _ => Transcript { inner: .Sha256(signet.hash.Sha256.new()) },
+    }
+}
+
+pub fn Transcript.hash_alg(t: Transcript) -> signet.hash.Algorithm {
+    match t.inner {
+        .Sha256(_) => .Sha256,
+        .Sha384(_) => .Sha384,
+    }
+}
+
+pub fn Transcript.hash_len(t: Transcript) -> u64 {
+    match t.inner {
+        .Sha256(_) => 32u64,
+        .Sha384(_) => 48u64,
+    }
+}
+
+pub fn Transcript.update(mut t: Transcript, data: [u8]) {
+    match t.inner {
+        .Sha256(h) => {
+            let next = h.clone()
+            next.update(data)
+            t.inner = .Sha256(move next)
+        },
+        .Sha384(h) => {
+            let next = h.clone()
+            next.update(data)
+            t.inner = .Sha384(move next)
+        },
+    }
+}
+
+pub fn Transcript.current_hash(t: Transcript) -> Vec<u8> {
+    match t.inner {
+        .Sha256(h) => {
+            let snap = h.clone()
+            let digest = snap.finalize()
+            snap.wipe()
+            let out: Vec<u8> = Vec.with_capacity(32u64)
+            for i in 0u64..32u64 { out.push(digest[i]) }
+            out
+        },
+        .Sha384(h) => {
+            let snap = h.clone()
+            let digest = snap.finalize()
+            snap.wipe()
+            let out: Vec<u8> = Vec.with_capacity(48u64)
+            for i in 0u64..48u64 { out.push(digest[i]) }
+            out
+        },
+    }
+}
+
+/// Empty-message hash `Hash("")` for `Derive-Secret(., "derived", "")`.
+pub fn empty_transcript_hash(alg: signet.hash.Algorithm) -> Vec<u8> fails { Error } {
+    match alg {
+        .Sha256 => {
+            let d = signet.hash.sha256([])
+            let out: Vec<u8> = Vec.with_capacity(32u64)
+            for i in 0u64..32u64 { out.push(d[i]) }
+            out
+        },
+        .Sha384 => {
+            let d = signet.hash.sha384([])
+            let out: Vec<u8> = Vec.with_capacity(48u64)
+            for i in 0u64..48u64 { out.push(d[i]) }
+            out
+        },
+        _ => fail Error.CryptoFailure,
+    }
+}
+
+/// RFC 8446 Section 4.4.1 HelloRetryRequest transcript replacement:
+/// replaces `ClientHello1` with `message_hash || 00 00 Hash.length || Hash(ClientHello1)`.
+pub fn Transcript.roll_for_hrr(mut t: Transcript) {
+    let ch1_hash = t.current_hash()
+    let alg = t.hash_alg()
+    t.wipe()
+    let fresh = match alg {
+        .Sha384 => Transcript { inner: .Sha384(signet.hash.Sha384.new()) },
+        _ => Transcript { inner: .Sha256(signet.hash.Sha256.new()) },
+    }
+    let hdr = [HANDSHAKE_TYPE_MESSAGE_HASH, 0u8, 0u8, ch1_hash.len().to_u8()]
+    fresh.update(hdr)
+    fresh.update(ch1_hash.view_of())
+    t = move fresh
+}
+
+pub fn Transcript.wipe(mut t: Transcript) {
+    match t.inner {
+        .Sha256(h) => {
+            let tmp = h.clone()
+            tmp.wipe()
+            t.inner = .Sha256(move tmp)
+        },
+        .Sha384(h) => {
+            let tmp = h.clone()
+            tmp.wipe()
+            t.inner = .Sha384(move tmp)
+        },
+    }
+}

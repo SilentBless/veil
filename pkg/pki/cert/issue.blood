@@ -1,0 +1,276 @@
+namespace veil.pki
+
+@derive(Copy)
+pub enum SigningKey {
+    Ed25519 { seed: [u8; 32] }
+    P256 { scalar: [u8; 32] }
+}
+
+pub fn tls_scheme(k: SigningKey) -> u16 {
+    match k {
+        .Ed25519(_) => 0x0807u16,
+        .P256(_) => 0x0403u16,
+    }
+}
+
+pub fn sign_tls(k: SigningKey, msg: [u8]) -> Vec<u8> fails { Error } {
+    match k {
+        .Ed25519(seed) => signet.curve.ed25519_sign(seed, msg).to_vec(),
+        .P256(sk) => try {
+            let rs = signet.curve.p256_ecdsa_sign_sha256(sk, msg)?
+            let der = [0u8; 72]
+            let n = signet.encoding.ecdsa_sig_to_der(rs, 32u64, mut der)?
+            der[0..n].to_vec()
+        } catch {
+            _ => fail Error.InvalidSignature,
+        },
+    }
+}
+
+pub fn spki_der(k: SigningKey) -> Vec<u8> fails { Error } {
+    try {
+        match k {
+            .Ed25519(seed) => signet.encoding.spki_encode_alloc(.Ed25519, signet.curve.ed25519_public_key(seed))?,
+            .P256(sk) => signet.encoding.spki_encode_alloc(.EcP256, signet.curve.p256_public_key(sk)?)?,
+        }
+    } catch {
+        _ => fail Error.MalformedDer,
+    }
+}
+
+pub struct CertSpec {
+    pub subject_cn: str
+    pub issuer_cn: str
+    pub serial: u32 = 1u32
+    pub not_before: i64
+    pub not_after: i64
+    pub is_ca: bool = false
+    pub path_len: Option<u32> = .None
+    pub digital_signature: bool = true
+    pub key_cert_sign: bool = false
+    pub server_auth: bool = true
+    pub client_auth: bool = false
+    pub sans: Vec<SanEntry> = Vec.new()
+    pub permitted: Vec<NameConstraintSubtree> = Vec.new()
+    pub excluded: Vec<NameConstraintSubtree> = Vec.new()
+    pub sct_list: Option<Vec<u8>> = .None
+}
+
+priv fn append_encoded(mut into: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        into.push(b)
+    }
+}
+
+priv fn cn_der(name: str) -> Vec<u8> {
+    let r = signet.encoding.DerBuf.new()
+    r.write_oid(b"\x55\x04\x03")
+    r.write_tlv(12u8, std.bytes.of_str(name))
+    wrapped(48u8, wrapped(49u8, wrapped(48u8, r.into_bytes())))
+}
+
+priv fn append_pair(mut b: Vec<u8>, n: u32) {
+    b.push(48u8 + (n / 10u32).to_u8())
+    b.push(48u8 + (n % 10u32).to_u8())
+}
+
+priv fn time_der(epoch: i64) -> Vec<u8> fails { Error } {
+    if epoch < -62135596800i64 || epoch > 253402300799i64 {
+        fail Error.MalformedDer
+    }
+    let days = epoch / 86400i64
+    let secs = epoch % 86400i64
+    if secs < 0i64 {
+        secs += 86400i64
+        days -= 1i64
+    }
+    let date = std.time.civil_from_days(days)
+    let year = date.year.to_u32()
+    let b: Vec<u8> = Vec.with_capacity(15u64)
+    let short = year >= 1950u32 && year < 2050u32
+    if !short {
+        append_pair(mut b, year / 100u32)
+    }
+    append_pair(mut b, year % 100u32)
+    append_pair(mut b, date.month.to_u32())
+    append_pair(mut b, date.day.to_u32())
+    append_pair(mut b, (secs / 3600i64).to_u32())
+    append_pair(mut b, ((secs / 60i64) % 60i64).to_u32())
+    append_pair(mut b, (secs % 60i64).to_u32())
+    b.push(90u8)
+    wrapped(if short { 23u8 } else { 24u8 }, b)
+}
+
+priv fn add_ext(mut dest: signet.encoding.DerBuf, oid: [u8], critical: bool, der: [u8]) {
+    let x = signet.encoding.DerBuf.new()
+    x.write_oid(oid)
+    if critical {
+        x.write_tlv(1u8, b"\xff")
+    }
+    x.write_octet_string(der)
+    dest.write_sequence(x.into_bytes())
+}
+
+priv fn encode_subtrees(trees: [NameConstraintSubtree]) -> Vec<u8> {
+    let out = signet.encoding.DerBuf.new()
+    for t in trees {
+        let d = signet.encoding.DerBuf.new()
+        match t {
+            .Dns(s) => d.write_tlv(0x82u8, std.bytes.of_str(s)),
+            .Ip4Cidr { addr, mask } => {
+                let b = addr.to_vec()
+                append_encoded(mut b, mask)
+                d.write_tlv(0x87u8, b)
+            },
+            .Ip6Cidr { addr, mask } => {
+                let b = addr.to_vec()
+                append_encoded(mut b, mask)
+                d.write_tlv(0x87u8, b)
+            },
+        }
+        out.write_sequence(d.into_bytes())
+    }
+    out.into_bytes()
+}
+
+priv fn make_extensions(s: CertSpec) -> Vec<u8> fails { Error } {
+    let ext = signet.encoding.DerBuf.new()
+    let basic = signet.encoding.DerBuf.new()
+    if s.is_ca {
+        basic.write_tlv(1u8, b"\xff")
+    }
+    if s.path_len is .Some(n) {
+        if !s.is_ca {
+            fail Error.MalformedDer
+        }
+        basic.write_integer_u32(n)
+    }
+    add_ext(mut ext, b"\x55\x1d\x13", true, wrapped(48u8, basic.into_bytes()))
+    if s.digital_signature || s.key_cert_sign {
+        let flags = if s.digital_signature { 128u8 } else { 0u8 }
+        if s.key_cert_sign {
+            flags |= 4u8
+        }
+        let unused = if s.key_cert_sign { 2u8 } else { 7u8 }
+        add_ext(mut ext, b"\x55\x1d\x0f", true, wrapped(3u8, [unused, flags]))
+    }
+    if s.server_auth || s.client_auth {
+        let e = signet.encoding.DerBuf.new()
+        if s.server_auth {
+            e.write_oid(b"\x2b\x06\x01\x05\x05\x07\x03\x01")
+        }
+        if s.client_auth {
+            e.write_oid(b"\x2b\x06\x01\x05\x05\x07\x03\x02")
+        }
+        add_ext(mut ext, b"\x55\x1d\x25", false, wrapped(48u8, e.into_bytes()))
+    }
+    if s.sans.len() != 0u64 {
+        let names = signet.encoding.DerBuf.new()
+        for san in s.sans {
+            match san {
+                .Dns(n) => {
+                    let b = std.bytes.of_str(n)
+                    let _ = dns_text(b)?
+                    names.write_tlv(0x82u8, b)
+                },
+                .Ip4(a) => names.write_tlv(0x87u8, a),
+                .Ip6(a) => names.write_tlv(0x87u8, a),
+            }
+        }
+        add_ext(mut ext, b"\x55\x1d\x11", false, wrapped(48u8, names.into_bytes()))
+    }
+    if s.permitted.len() != 0u64 || s.excluded.len() != 0u64 {
+        let e = signet.encoding.DerBuf.new()
+        if s.permitted.len() != 0u64 {
+            e.write_tlv(0xa0u8, encode_subtrees(s.permitted))
+        }
+        if s.excluded.len() != 0u64 {
+            e.write_tlv(0xa1u8, encode_subtrees(s.excluded))
+        }
+        add_ext(mut ext, b"\x55\x1d\x1e", true, wrapped(48u8, e.into_bytes()))
+    }
+    if s.sct_list is .Some(list) {
+        let _ = try { parse_sct_list(list)? } catch { _ => fail Error.MalformedDer }
+        add_ext(mut ext, b"\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x02", false, wrapped(4u8, list))
+    }
+    wrapped(0xa3u8, wrapped(48u8, ext.into_bytes()))
+}
+
+pub fn build_x509_der(spec: CertSpec, subject_key: SigningKey, issuer_key: SigningKey) -> Vec<u8> fails { Error } {
+    if spec.serial == 0u32 || spec.not_after < spec.not_before {
+        fail Error.MalformedDer
+    }
+    let a = signet.encoding.DerBuf.new()
+    match issuer_key {
+        .Ed25519(_) => a.write_oid(b"\x2b\x65\x70"),
+        .P256(_) => a.write_oid(b"\x2a\x86\x48\xce\x3d\x04\x03\x02"),
+    }
+    let alg = wrapped(48u8, a.into_bytes())
+    let v = signet.encoding.DerBuf.new()
+    v.write_tlv(0xa0u8, b"\x02\x01\x02")
+    v.write_integer_u32(spec.serial)
+    let t = v.into_bytes()
+    append_encoded(mut t, alg)
+    append_encoded(mut t, cn_der(spec.issuer_cn))
+    let times = time_der(spec.not_before)?
+    append_encoded(mut times, time_der(spec.not_after)?)
+    append_encoded(mut t, wrapped(48u8, times))
+    append_encoded(mut t, cn_der(spec.subject_cn))
+    append_encoded(mut t, spki_der(subject_key)?)
+    append_encoded(mut t, make_extensions(spec)?)
+    let cert = wrapped(48u8, t)
+    let sig = sign_tls(issuer_key, cert)?
+    append_encoded(mut cert, alg)
+    let bits = signet.encoding.DerBuf.new()
+    bits.write_bit_string_bytes(sig)
+    append_encoded(mut cert, bits.into_bytes())
+    wrapped(48u8, cert)
+}
+
+pub fn localhost_self_signed_ed25519(seed: [u8; 32], now_unix: i64) -> (Vec<u8>, SigningKey) fails { Error } {
+    if now_unix < -62135596500i64 || now_unix > 253402214399i64 {
+        fail Error.MalformedDer
+    }
+    let k = SigningKey.Ed25519(seed)
+    let v6 = [0u8; 16]
+    v6[15] = 1u8
+    let sans: Vec<SanEntry> = Vec.new()
+    sans.push(.Dns("localhost"))
+    sans.push(.Ip4([127u8, 0u8, 0u8, 1u8]))
+    sans.push(.Ip6(v6))
+    let s = CertSpec {
+        subject_cn: "localhost",
+        issuer_cn: "localhost",
+        not_before: now_unix - 300i64,
+        not_after: now_unix + 86400i64,
+        sans,
+    }
+    (build_x509_der(s, k, k)?, k)
+}
+
+/// Mints a browser-compatible ECDSA P-256 (`0x0403`) X.509v3 localhost certificate (`localhost`, `127.0.0.1`, `::1`).
+pub fn localhost_self_signed_p256(seed: [u8; 32], now_unix: i64) -> (Vec<u8>, SigningKey) fails { Error } {
+    if now_unix < -62135596500i64 || now_unix > 253402214399i64 {
+        fail Error.MalformedDer
+    }
+    let sk = signet.hash.sha256(seed)
+    sk[0] &= 0x7fu8
+    sk[31] |= 0x01u8
+    let k = SigningKey.P256(sk)
+    let v6 = [0u8; 16]
+    v6[15] = 1u8
+    let sans: Vec<SanEntry> = Vec.new()
+    sans.push(.Dns("localhost"))
+    sans.push(.Ip4([127u8, 0u8, 0u8, 1u8]))
+    sans.push(.Ip6(v6))
+    let s = CertSpec {
+        subject_cn: "localhost",
+        issuer_cn: "localhost",
+        not_before: now_unix - 300i64,
+        not_after: now_unix + 86400i64,
+        is_ca: true,
+        key_cert_sign: true,
+        sans,
+    }
+    (build_x509_der(s, k, k)?, k)
+}

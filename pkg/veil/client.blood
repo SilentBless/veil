@@ -1,0 +1,606 @@
+namespace veil
+
+pub struct ClientSettings {
+    pub profile: veil.browser.Profile
+    pub roots: Option<veil.pki.TrustStore> = .None
+    pub proxy: Option<ProxyConfig> = .None
+    pub ech_config_list: Option<Vec<u8>> = .None
+    pub require_ech: bool = false
+    pub default_version: HttpVersion = .Auto
+    pub max_redirects: u64 = 10u64
+    pub follow_redirects: bool = true
+    pub auto_decompress: bool = true
+    pub max_body_bytes: u64 = veil.http.DEFAULT_MAX_BODY_BYTES
+    pub timeout_ns: u64 = DEFAULT_TIMEOUT_NS
+}
+
+pub fn ClientSettings.chrome() -> ClientSettings {
+    ClientSettings {
+        profile: veil.browser.Profile.chrome(),
+    }
+}
+
+pub fn ClientSettings.firefox() -> ClientSettings {
+    ClientSettings {
+        profile: veil.browser.Profile.firefox(),
+    }
+}
+
+pub fn ClientSettings.safari() -> ClientSettings {
+    ClientSettings {
+        profile: veil.browser.Profile.safari(),
+    }
+}
+
+pub linear struct ClientBuilder {
+    settings: ClientSettings
+    cookies: Option<CookieStore>
+}
+
+pub fn ClientBuilder.new() -> ClientBuilder {
+    ClientBuilder {
+        settings: ClientSettings.chrome(),
+        cookies: .None,
+    }
+}
+
+pub fn ClientBuilder.profile(move b: ClientBuilder, profile: veil.browser.Profile) -> ClientBuilder {
+    b.settings.profile = profile.clone()
+    b
+}
+
+pub fn ClientBuilder.roots(move b: ClientBuilder, roots: veil.pki.TrustStore) -> ClientBuilder {
+    b.settings.roots = .Some(roots.clone())
+    b
+}
+
+pub fn ClientBuilder.proxy(move b: ClientBuilder, proxy: ProxyConfig) -> ClientBuilder {
+    b.settings.proxy = .Some(proxy.clone())
+    b
+}
+
+pub fn ClientBuilder.proxy_url(move b: ClientBuilder, raw_url: str) -> ClientBuilder fails { Error } {
+    let parsed = try {
+        ProxyConfig.parse(raw_url)?
+    } catch {
+        e => {
+            b.abort()
+            fail e
+        },
+    }
+    b.settings.proxy = .Some(move parsed)
+    b
+}
+
+@derive(Copy, Eq)
+pub enum EchPolicy {
+    GreaseOrOpportunistic
+    Required
+}
+
+pub fn ClientBuilder.ech_configs(move b: ClientBuilder, ech_wire: [u8], policy: EchPolicy) -> ClientBuilder {
+    b.settings.ech_config_list = .Some(ech_wire.to_vec())
+    b.settings.require_ech = policy == .Required
+    b
+}
+
+pub fn ClientBuilder.http_version(move b: ClientBuilder, ver: HttpVersion) -> ClientBuilder {
+    b.settings.default_version = ver
+    b
+}
+
+pub fn ClientBuilder.max_redirects(move b: ClientBuilder, max_hops: u64) -> ClientBuilder {
+    b.settings.max_redirects = max_hops
+    b.settings.follow_redirects = max_hops > 0u64
+    b
+}
+
+pub fn ClientBuilder.no_redirects(move b: ClientBuilder) -> ClientBuilder {
+    b.settings.follow_redirects = false
+    b
+}
+
+pub fn ClientBuilder.disable_auto_decompress(move b: ClientBuilder) -> ClientBuilder {
+    b.settings.auto_decompress = false
+    b
+}
+
+pub fn ClientBuilder.timeout_ms(move b: ClientBuilder, ms: u64) -> ClientBuilder {
+    b.settings.timeout_ns = std.u64.saturating_mul(ms, 1000000u64)
+    b
+}
+
+pub fn ClientBuilder.cookies(move b: ClientBuilder, move store: CookieStore) -> ClientBuilder {
+    let ClientBuilder { settings, cookies } = move b
+    if move cookies is .Some(prev) {
+        prev.close()
+    }
+    ClientBuilder {
+        settings,
+        cookies: .Some(move store),
+    }
+}
+
+pub fn ClientBuilder.abort(move b: ClientBuilder) {
+    let ClientBuilder { settings: _, cookies } = move b
+    if move cookies is .Some(store) {
+        store.close()
+    }
+}
+
+/// Shareable tasks-native HTTP/1.1 + HTTP/2 + HTTP/3 client with Chrome/Firefox/Safari impersonation,
+/// shared `CookieStore`, H1/H2/H3 connection pooling, 1-RTT TLS resumption, and RFC 9849 ECH.
+/// Borrow `&client` (`client: Client`) freely across `std.tasks` `scope { fork { ... } }` and `all { ... }`!
+pub linear struct Client {
+    pub settings: ClientSettings
+    roots: veil.pki.TrustStore
+    pool: ConnectionPool
+    cookies: CookieStore
+}
+
+pub fn ClientBuilder.build(move b: ClientBuilder) -> Client needs { std.sys.TlsRoots } fails { Error } {
+    let ClientBuilder { settings, cookies } = move b
+    let store = match move cookies {
+        .Some(s) => move s,
+        .None => CookieStore.new(),
+    }
+    let resolved_roots = match settings.roots {
+        .Some(r) => r.clone(),
+        .None => try {
+            load_system_roots()?
+        } catch {
+            e => {
+                store.close()
+                fail e
+            },
+        },
+    }
+    Client {
+        settings,
+        roots: move resolved_roots,
+        pool: ConnectionPool.new(),
+        cookies: move store,
+    }
+}
+
+pub fn Client.builder() -> ClientBuilder {
+    ClientBuilder.new()
+}
+
+pub fn Client.chrome() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().build()?
+}
+
+pub fn Client.chrome157() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.chrome157()).build()?
+}
+
+pub fn Client.chrome154() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.chrome154()).build()?
+}
+
+pub fn Client.chrome151() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.chrome151()).build()?
+}
+
+pub fn Client.firefox() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.firefox()).build()?
+}
+
+pub fn Client.firefox162() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.firefox162()).build()?
+}
+
+pub fn Client.firefox155() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.firefox155()).build()?
+}
+
+pub fn Client.firefox154() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.firefox154()).build()?
+}
+
+pub fn Client.safari() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.safari()).build()?
+}
+
+pub fn Client.safari27_3() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.safari27_3()).build()?
+}
+
+pub fn Client.safari26() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.safari26()).build()?
+}
+
+pub fn Client.safari26_4() -> Client needs { std.sys.TlsRoots } fails { Error } {
+    ClientBuilder.new().profile(veil.browser.Profile.safari26_4()).build()?
+}
+
+pub fn Client.from_profile_json(
+    json_text: str,
+    roots: veil.pki.TrustStore,
+) -> Client fails { Error } {
+    let profile = try {
+        veil.browser.Profile.from_json(json_text)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    Client.with_roots(profile, roots)
+}
+
+pub fn Client.with_roots(
+    profile: veil.browser.Profile,
+    roots: veil.pki.TrustStore,
+) -> Client {
+    let settings = ClientSettings {
+        profile: profile.clone(),
+        roots: .Some(roots.clone()),
+    }
+    Client {
+        settings,
+        roots: roots.clone(),
+        pool: ConnectionPool.new(),
+        cookies: CookieStore.new(),
+    }
+}
+
+pub fn Client.share(c: Client) -> Client {
+    Client {
+        settings: c.settings.clone(),
+        roots: c.roots.clone(),
+        pool: c.pool.share(),
+        cookies: c.cookies.share(),
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { settings: _, roots: _, pool, cookies } = move c
+    pool.close()
+    cookies.close()
+}
+
+pub fn Client.cookies(c: Client) -> CookieStore {
+    c.cookies.share()
+}
+
+pub fn Client.idle_connections(c: Client) -> u64 {
+    c.pool.idle_count()
+}
+
+/// Opens a live stateful browser tab (`Session`) sharing this `Client`'s connection pool, TLS tickets, ECH cache, and `CookieStore`.
+pub fn Client.tab(c: Client) -> Session {
+    Session.from_client(c, c.cookies.share())
+}
+
+/// Opens an incognito browser tab (`Session`) sharing this `Client`'s connection pool & TLS/ECH caches with an isolated fresh `CookieStore`.
+pub fn Client.isolated_tab(c: Client) -> Session {
+    Session.from_client(c, CookieStore.new())
+}
+
+/// Opens a browser tab (`Session`) using a caller-supplied `CookieStore`.
+pub fn Client.tab_with_cookies(c: Client, move store: CookieStore) -> Session {
+    Session.from_client(c, move store)
+}
+
+fn execute_single_hop(
+    settings: ClientSettings,
+    roots: veil.pki.TrustStore,
+    pool: ConnectionPool,
+    target_url: veil.http.Url,
+    desired_ver: HttpVersion,
+    alt_h3_port: Option<u16>,
+    mut nav_ctx: veil.browser.Context,
+    method: veil.http.Method,
+    intent: veil.browser.Intent,
+    activation: veil.browser.Activation,
+    extra_headers: veil.http.Headers,
+    body: [u8],
+    now_unix: i64,
+    deadline_ns: u64,
+) -> ExchangeOutput needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    let origin = target_url.origin()
+    let is_https = origin.is_https()
+    if !is_https {
+        if desired_ver == .Http2 || desired_ver == .Http3 {
+            fail Error.protocol_mismatch("HTTP/2 and HTTP/3 require an https:// URL")
+        }
+        let head = try {
+            nav_ctx.prepare_request(
+                method,
+                target_url,
+                intent,
+                activation,
+                extra_headers,
+                .Http1,
+                now_unix,
+            )?
+        } catch {
+            e => fail Error.from_http(e),
+        }
+        let key = pool_origin_key(origin, settings.proxy, .Http1)
+        if pool.take_http1(key) is .Some(cached) {
+            let res = try cached.exchange(head, body, settings.max_body_bytes, deadline_ns)
+            match move res {
+                .Ok(ok) => {
+                    pool.put_http1(move cached)
+                    return ok
+                },
+                .Err(_) => {
+                    cached.close()
+                },
+            }
+        }
+        let ch = open_tcp_stream(settings.proxy, origin.host, origin.port, deadline_ns)?
+        let fresh = Http1Transport {
+            key,
+            ch: move ch,
+            reusable: true,
+        }
+        let out = try {
+            fresh.exchange(head, body, settings.max_body_bytes, deadline_ns)?
+        } catch {
+            e => {
+                fresh.close()
+                fail e
+            },
+        }
+        pool.put_http1(move fresh)
+        return out
+    }
+
+    // Check if HTTP/3 is explicitly requested or auto-upgraded via Alt-Svc (when no TCP-only proxy is configured).
+    let use_h3 = desired_ver == .Http3
+        || (desired_ver == .Auto && settings.proxy is .None && alt_h3_port is .Some(_))
+    if use_h3 {
+        if settings.proxy is .Some(_) && desired_ver == .Http3 {
+            fail Error.protocol_mismatch("HTTP/3 UDP cannot tunnel over TCP HTTP CONNECT or SOCKS5 connect")
+        }
+        let h3_port = if desired_ver == .Auto {
+            alt_h3_port ?? origin.port
+        } else {
+            origin.port
+        }
+        let h3_origin = veil.http.Origin {
+            scheme: "https",
+            host: origin.host.clone(),
+            port: h3_port,
+        }
+        let head = try {
+            nav_ctx.prepare_request(
+                method,
+                target_url,
+                intent,
+                activation,
+                extra_headers,
+                .Multiplexed,
+                now_unix,
+            )?
+        } catch {
+            e => fail Error.from_http(e),
+        }
+        let h3_key = pool_origin_key(h3_origin, .None, .Http3)
+        if pool.take_http3(h3_key) is .Some(cached_h3) {
+            let attempt = try cached_h3.exchange(head, body, settings.max_body_bytes, deadline_ns)
+            match move attempt {
+                .Ok(ok) => {
+                    pool.put_http3(move cached_h3)
+                    return ok
+                },
+                .Err(err) => {
+                    cached_h3.close()
+                    if desired_ver == .Http3 {
+                        fail err
+                    }
+                },
+            }
+        } else {
+            let ech_wire = pool.ech_for_host(origin.host, settings.ech_config_list)
+            let dialed = try dial_http3(
+                h3_key,
+                origin.host,
+                h3_port,
+                settings.profile,
+                roots,
+                ech_wire,
+                settings.require_ech,
+                deadline_ns,
+            )
+            match move dialed {
+                .Ok(fresh_h3) => {
+                    let ex_res = try fresh_h3.exchange(head, body, settings.max_body_bytes, deadline_ns)
+                    match move ex_res {
+                        .Ok(ok) => {
+                            pool.put_http3(move fresh_h3)
+                            return ok
+                        },
+                        .Err(err) => {
+                            fresh_h3.close()
+                            if desired_ver == .Http3 {
+                                fail err
+                            }
+                        },
+                    }
+                },
+                .Err(err) => {
+                    if desired_ver == .Http3 {
+                        fail err
+                    }
+                },
+            }
+        }
+    }
+
+    // HTTPS over TCP + TLS 1.3 (HTTP/2 or HTTP/1.1 via ALPN).
+    let tls_key = pool_origin_key(origin, settings.proxy, desired_ver)
+    if pool.take_tls(tls_key) is .Some(cached_tls) {
+        let framing = if cached_tls.is_http2() {
+            veil.browser.WireFraming.Multiplexed
+        } else {
+            veil.browser.WireFraming.Http1
+        }
+        let head = try {
+            nav_ctx.prepare_request(
+                method,
+                target_url,
+                intent,
+                activation,
+                extra_headers,
+                framing,
+                now_unix,
+            )?
+        } catch {
+            e => {
+                pool.put_tls(move cached_tls)
+                fail Error.from_http(e)
+            },
+        }
+        let attempt = try cached_tls.exchange(head, body, settings.max_body_bytes, deadline_ns)
+        match move attempt {
+            .Ok(ok) => {
+                pool.put_tickets(origin.host, ok.new_tickets.view_of())
+                pool.put_tls(move cached_tls)
+                return ok
+            },
+            .Err(_) => {
+                cached_tls.close()
+            },
+        }
+    }
+
+    let alpn_override: Option<Vec<str>> = match desired_ver {
+        .Http1 => .Some(["http/1.1"].to_vec()),
+        .Http2 => .Some(["h2"].to_vec()),
+        _ => .None,
+    }
+    let ticket = pool.take_ticket(origin.host, wall_unix_ms())
+    let ech_wire = pool.ech_for_host(origin.host, settings.ech_config_list)
+    let (transport, updated_ech) = dial_tls(
+        tls_key,
+        settings.proxy,
+        origin.host,
+        origin.port,
+        settings.profile,
+        roots,
+        alpn_override,
+        ticket,
+        ech_wire,
+        settings.require_ech,
+        deadline_ns,
+    )?
+    if updated_ech is .Some(new_ech) {
+        pool.put_ech_for_host(origin.host, new_ech)
+    }
+    if desired_ver == .Http2 && !transport.is_http2() {
+        transport.close()
+        fail Error.protocol_mismatch("server did not negotiate HTTP/2 via ALPN")
+    }
+    let framing = if transport.is_http2() {
+        veil.browser.WireFraming.Multiplexed
+    } else {
+        veil.browser.WireFraming.Http1
+    }
+    let head = try {
+        nav_ctx.prepare_request(
+            method,
+            target_url,
+            intent,
+            activation,
+            extra_headers,
+            framing,
+            now_unix,
+        )?
+    } catch {
+        e => {
+            transport.close()
+            fail Error.from_http(e)
+        },
+    }
+    let out = try {
+        transport.exchange(head, body, settings.max_body_bytes, deadline_ns)?
+    } catch {
+        e => {
+            transport.close()
+            fail e
+        },
+    }
+    pool.put_tickets(origin.host, out.new_tickets.view_of())
+    pool.put_tls(move transport)
+    out
+}
+
+pub fn Client.send(
+    c: Client,
+    req: Request,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    let tab = c.tab()
+    let res = try tab.send(req)
+    tab.close()
+    match move res {
+        .Ok(resp) => resp,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Client.get(
+    c: Client,
+    url: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    c.send(Request.get(url))?
+}
+
+pub fn Client.head(
+    c: Client,
+    url: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    c.send(Request.head(url))?
+}
+
+pub fn Client.post_json_text(
+    c: Client,
+    url: str,
+    json_body: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    c.send(Request.post(url).json_text(json_body)?)?
+}
+
+pub fn Client.post_json<T: std.Json>(
+    c: Client,
+    url: str,
+    value: T,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    c.send(Request.post(url).json<T>(value)?)?
+}
+
+pub fn Client.post_form(
+    c: Client,
+    url: str,
+    fields: [(str, str)],
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    c.send(Request.post(url).form(fields)?)?
+}
+
+/// One-shot Chrome `GET` using OS root certificates.
+pub fn get(
+    url: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let client = Client.chrome()?
+    let res = try client.get(url)
+    client.close()
+    match move res {
+        .Ok(resp) => resp,
+        .Err(e) => fail e,
+    }
+}
+
+/// One-shot Chrome `POST` with a JSON string payload using OS root certificates.
+pub fn post_json_text(
+    url: str,
+    json_body: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let client = Client.chrome()?
+    let res = try client.post_json_text(url, json_body)
+    client.close()
+    match move res {
+        .Ok(resp) => resp,
+        .Err(e) => fail e,
+    }
+}

@@ -1,0 +1,67 @@
+namespace veil.pki
+
+pub const DEFAULT_MAX_CERT_UNCOMPRESSED: u64 = 262144u64
+
+@derive(Copy, Eq)
+pub enum CertCompressionAlg {
+    Zlib
+    Brotli
+    Zstd
+}
+
+pub fn CertCompressionAlg.id(a: CertCompressionAlg) -> u16 {
+    match a {
+        .Zlib => 1u16,
+        .Brotli => 2u16,
+        .Zstd => 3u16,
+    }
+}
+
+pub fn CertCompressionAlg.from_id(id: u16) -> Option<CertCompressionAlg> {
+    match id {
+        1u16 => .Some(.Zlib),
+        2u16 => .Some(.Brotli),
+        3u16 => .Some(.Zstd),
+        _ => .None,
+    }
+}
+
+pub fn compress_certificate_body(alg: CertCompressionAlg, raw_body: [u8]) -> Vec<u8> fails { Error } {
+    if raw_body.len() > 0xffffffu64 {
+        fail Error.DecompressionLimitExceeded
+    }
+    match alg {
+        .Zlib => std.compress.deflate.deflate_zlib(raw_body),
+        .Brotli => brotli.compress(raw_body),
+        .Zstd => std.compress.zstd.compress(raw_body),
+    }
+}
+
+pub fn decompress_certificate_body(
+    alg: CertCompressionAlg,
+    compressed: [u8],
+    expected_uncompressed_len: u32,
+    max_allowed: u64,
+) -> Vec<u8> fails { Error } {
+    let n = expected_uncompressed_len.to_u64()
+    if n > max_allowed || n > 0xffffffu64 {
+        fail Error.DecompressionLimitExceeded
+    }
+    let out = match alg {
+        .Zlib => try {
+            std.compress.deflate.inflate_zlib(compressed, .{
+                max_out: n,
+                max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+                size_hint: 0u64,
+            })?
+        } catch {
+            _ => fail Error.DecompressionFailed,
+        },
+        .Brotli => try { brotli.decompress(compressed, n)? } catch { _ => fail Error.DecompressionFailed },
+        .Zstd => try { std.compress.zstd.decompress(compressed, n)? } catch { _ => fail Error.DecompressionFailed },
+    }
+    if out.len() != n {
+        fail Error.DecompressionFailed
+    }
+    out
+}

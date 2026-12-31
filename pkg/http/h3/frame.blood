@@ -1,0 +1,74 @@
+namespace veil.http
+
+pub const H3_FRAME_DATA: u64 = 0u64
+pub const H3_FRAME_HEADERS: u64 = 1u64
+pub const H3_RESERVED_H2_PRIORITY: u64 = 2u64
+pub const H3_FRAME_CANCEL_PUSH: u64 = 3u64
+pub const H3_FRAME_SETTINGS: u64 = 4u64
+pub const H3_FRAME_PUSH_PROMISE: u64 = 5u64
+pub const H3_RESERVED_H2_PING: u64 = 6u64
+pub const H3_FRAME_GOAWAY: u64 = 7u64
+pub const H3_RESERVED_H2_WINDOW_UPDATE: u64 = 8u64
+pub const H3_RESERVED_H2_CONTINUATION: u64 = 9u64
+pub const H3_FRAME_MAX_PUSH_ID: u64 = 13u64
+
+pub const H3_RESERVED_SETTING_MIN: u64 = 2u64
+pub const H3_RESERVED_SETTING_MAX: u64 = 5u64
+
+pub const H3_STREAM_CONTROL: u64 = 0u64
+pub const H3_STREAM_PUSH: u64 = 1u64
+pub const H3_STREAM_QPACK_ENCODER: u64 = 2u64
+pub const H3_STREAM_QPACK_DECODER: u64 = 3u64
+
+pub const H3_CLIENT_CONTROL_STREAM_ID: u64 = 2u64
+pub const H3_SERVER_CONTROL_STREAM_ID: u64 = 3u64
+pub const H3_CLIENT_QPACK_DEC_STREAM_ID: u64 = 10u64
+pub const H3_SERVER_QPACK_DEC_STREAM_ID: u64 = 11u64
+pub const H3_CLIENT_GREASE_UNI_STREAM_ID: u64 = 14u64
+pub const H3_MIN_UNI_STREAMS_FOR_GREASE: u64 = 4u64
+
+pub const H3_DEFAULT_FIELD_SECTION_LIMIT: u64 = 262144u64
+pub const H3_MAX_SETTINGS_PAYLOAD_LEN: u64 = 4096u64
+pub const H3_FEED_CHUNK_LEN: u64 = 16384u64
+pub const H3_MAX_OBSERVED_GREASE_FRAMES: u64 = 16u64
+
+priv const QPACK_DECODER_CANCEL_MASK: u8 = 0xc0u8
+priv const QPACK_DECODER_CANCEL_TAG: u8 = 0x40u8
+priv const QPACK_DECODER_CANCEL_PREFIX: u8 = 0x3fu8
+
+@derive(octet.Embedded)
+pub service H3SettingWire {
+    fn id() -> octet.Varint62
+    fn value() -> octet.Varint62
+}
+
+@derive(octet.Layout)
+pub service H3SettingsPayload {
+    @octet.rest
+    fn entries() -> [H3SettingWire.View]
+}
+
+@derive(octet.Layout)
+pub service H3Frame {
+    fn kind() -> octet.Varint62
+    @octet.length_of(payload)
+    fn length() -> octet.Varint62
+    fn payload() -> [u8]
+}
+
+priv fn h3_get(settings: [H3Setting], id: u64, fallback: u64) -> u64 {
+    for i in 0u64..settings.len() {
+        if settings[i].id == id {
+            return settings[i].value
+        }
+    }
+    fallback
+}
+
+priv fn h3_write_frame(id: u64, payload: [u8], mut out: Vec<u8>) -> () fails { Error } {
+    let _ = try {
+        H3Frame.append(mut out, kind: id, payload: payload)?
+    } catch {
+        _ => fail Error.ProtocolError,
+    }
+}

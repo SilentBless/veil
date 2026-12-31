@@ -1,0 +1,356 @@
+namespace veil
+
+pub struct TlsTransport {
+    pub key: str
+    pub ch: TcpChannel
+    pub tls: veil.tls.ClientConnection
+    pub h2: Option<veil.http.Http2Connection> = .None
+    pub reusable: bool = true
+}
+
+pub fn TlsTransport.close(mut t: TlsTransport) needs { std.sys.Net, std.sys.Poll } {
+    t.reusable = false
+    t.tls.wipe()
+    t.ch.close()
+}
+
+pub fn TlsTransport.is_http2(t: TlsTransport) -> bool {
+    t.h2 is .Some(_)
+}
+
+pub fn TlsTransport.can_reuse(t: TlsTransport) -> bool {
+    if !t.reusable || t.tls.is_peer_closed() {
+        return false
+    }
+    match t.h2 {
+        .Some(h2) => h2.can_open_stream(),
+        .None => true,
+    }
+}
+
+priv fn flush_tls_tx(
+    mut ch: TcpChannel,
+    mut tls: veil.tls.ClientConnection,
+    deadline_ns: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let net_tx = tls.take_network_tx()
+    if net_tx.len() > 0u64 {
+        ch.send_all(net_tx.view_of(), deadline_ns)?
+    }
+}
+
+priv fn pump_tls_handshake(
+    mut ch: TcpChannel,
+    mut tls: veil.tls.ClientConnection,
+    deadline_ns: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let rx: Vec<u8> = Vec.with_capacity(TCP_SCRATCH_BYTES)
+    while !tls.is_handshake_complete() {
+        flush_tls_tx(mut ch, mut tls, deadline_ns)?
+        if tls.is_handshake_complete() {
+            break
+        }
+        rx.clear()
+        let got = ch.recv_chunk(mut rx, deadline_ns)?
+        if got == 0u64 {
+            fail Error.io("TLS peer closed connection during handshake")
+        }
+        try {
+            tls.feed_network(rx.view_of())?
+        } catch {
+            e => fail Error.from_tls(e),
+        }
+    }
+    flush_tls_tx(mut ch, mut tls, deadline_ns)?
+}
+
+pub fn dial_tls(
+    pool_key: str,
+    proxy: Option<ProxyConfig>,
+    host: str,
+    port: u16,
+    profile: veil.browser.Profile,
+    roots: veil.pki.TrustStore,
+    alpn_override: Option<Vec<str>>,
+    resumption: Option<veil.tls.ResumptionTicket>,
+    ech_configs: Option<Vec<u8>>,
+    require_ech: bool,
+    deadline_ns: u64,
+) -> (TlsTransport, Option<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    let attempt_ech = ech_configs.clone()
+    let retried_ech = false
+    loop {
+        let ch = open_tcp_stream(proxy, host, port, deadline_ns)?
+        let seed = try {
+            random_seed32()?
+        } catch {
+            e => {
+                ch.close()
+                fail e
+            },
+        }
+        let sni_opt: Option<str> = if (try std.sys.IpAddr.parse(host)) is .Ok(_) {
+            .None
+        } else {
+            .Some(host.clone())
+        }
+        let tls_cfg = veil.tls.ClientConfig {
+            spec: profile.tls.clone(),
+            server_name: sni_opt,
+            alpn_override: alpn_override.clone(),
+            roots: roots.clone(),
+            verify_opts: veil.pki.VerifyOptions.chrome_server(wall_unix_sec()),
+            client_cert_chain: Vec.new(),
+            client_signing_key: .None,
+            resumption: if retried_ech { .None } else { resumption.clone() },
+            quic_transport_params: .None,
+            now_ms: wall_unix_ms(),
+            ech_config_list: attempt_ech.clone(),
+            require_ech,
+            local_alps_settings: .None,
+        }
+        let rand = veil.tls.ClientRandomMaterial.from_seed(seed)
+        let tls = try {
+            veil.tls.ClientConnection.connect(tls_cfg, rand)?
+        } catch {
+            e => {
+                ch.close()
+                fail Error.from_tls(e)
+            },
+        }
+        let hs_res = try pump_tls_handshake(mut ch, mut tls, deadline_ns)
+        if hs_res is .Err(err) {
+            let fresh_retry = tls.ech_retry_configs()
+            tls.wipe()
+            ch.close()
+            if !retried_ech && err.tls == .Some(veil.tls.Error.EchRejected) {
+                if fresh_retry is .Some(new_ech_wire) {
+                    attempt_ech = .Some(new_ech_wire)
+                    retried_ech = true
+                    continue
+                }
+            }
+            fail err
+        }
+        let negotiated = tls.negotiated_alpn() ?? "http/1.1"
+        let h2_opt: Option<veil.http.Http2Connection> = if negotiated == "h2" {
+            .Some(veil.http.Http2Connection.new_client(profile.h2))
+        } else {
+            .None
+        }
+        let updated_ech: Option<Vec<u8>> = if retried_ech { attempt_ech } else { .None }
+        return (
+            TlsTransport {
+                key: pool_key.clone(),
+                ch: move ch,
+                tls: move tls,
+                h2: move h2_opt,
+                reusable: true,
+            },
+            updated_ech,
+        )
+    }
+}
+
+pub fn TlsTransport.exchange(
+    mut t: TlsTransport,
+    req_head: veil.http.RequestHead,
+    req_body: [u8],
+    max_body_bytes: u64,
+    deadline_ns: u64,
+) -> ExchangeOutput needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if t.h2 is .Some(_) {
+        return t.exchange_http2(req_head, req_body, max_body_bytes, deadline_ns)?
+    }
+    t.exchange_http1(req_head, req_body, max_body_bytes, deadline_ns)?
+}
+
+fn TlsTransport.exchange_http1(
+    mut t: TlsTransport,
+    req_head: veil.http.RequestHead,
+    req_body: [u8],
+    max_body_bytes: u64,
+    deadline_ns: u64,
+) -> ExchangeOutput needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let wire = try {
+        encode_h1_wire_request(req_head, req_body)?
+    } catch {
+        e => {
+            t.reusable = false
+            fail e
+        },
+    }
+    try {
+        t.tls.write_app_data(wire.view_of())?
+    } catch {
+        e => {
+            t.reusable = false
+            fail Error.from_tls(e)
+        },
+    }
+    flush_tls_tx(mut t.ch, mut t.tls, deadline_ns)?
+
+    let app_rx: Vec<u8> = Vec.new()
+    let net_rx: Vec<u8> = Vec.with_capacity(TCP_SCRATCH_BYTES)
+    loop {
+        let chunk = t.tls.take_app_data()
+        for b in chunk {
+            app_rx.push(b)
+        }
+        if app_rx.len() > 0u64 {
+            let parsed = try {
+                try_parse_h1_wire_response(app_rx.view_of(), t.tls.is_peer_closed(), req_head.method, max_body_bytes)?
+            } catch {
+                e => {
+                    t.reusable = false
+                    fail e
+                },
+            }
+            if move parsed is .Some(decoded) {
+                t.reusable = decoded.keep_alive && !t.tls.is_peer_closed() && decoded.consumed == app_rx.len()
+                return ExchangeOutput {
+                    head: decoded.head.clone(),
+                    body: decoded.body.clone(),
+                    version: .Http1,
+                    new_tickets: t.tls.take_new_tickets(),
+                    resumed_tls: t.tls.is_resumed(),
+                    ech_accepted: t.tls.is_ech_accepted(),
+                }
+            }
+        }
+        if t.tls.is_peer_closed() {
+            t.reusable = false
+            fail Error.io("TLS peer sent close_notify before full HTTP/1.1 response")
+        }
+        net_rx.clear()
+        let got = t.ch.recv_chunk(mut net_rx, deadline_ns)?
+        if got == 0u64 {
+            t.reusable = false
+            fail Error.io("TLS socket EOF before full HTTP/1.1 response")
+        }
+        try {
+            t.tls.feed_network(net_rx.view_of())?
+        } catch {
+            e => {
+                t.reusable = false
+                fail Error.from_tls(e)
+            },
+        }
+        flush_tls_tx(mut t.ch, mut t.tls, deadline_ns)?
+    }
+}
+
+fn TlsTransport.exchange_http2(
+    mut t: TlsTransport,
+    req_head: veil.http.RequestHead,
+    req_body: [u8],
+    max_body_bytes: u64,
+    deadline_ns: u64,
+) -> ExchangeOutput needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let h2_slot = move t.h2
+    t.h2 = .None
+    let .Some(h2) = move h2_slot else {
+        fail Error.io("missing HTTP/2 state on TLS transport")
+    }
+    let stream_id = try {
+        h2.open_request(req_head, req_body, true)?
+    } catch {
+        e => {
+            t.reusable = false
+            fail Error.from_http(e)
+        },
+    }
+    let initial_h2_tx = h2.take_tx()
+    if initial_h2_tx.len() > 0u64 {
+        try {
+            t.tls.write_app_data(initial_h2_tx.view_of())?
+        } catch {
+            e => {
+                t.reusable = false
+                fail Error.from_tls(e)
+            },
+        }
+        flush_tls_tx(mut t.ch, mut t.tls, deadline_ns)?
+    }
+
+    let net_rx: Vec<u8> = Vec.with_capacity(TCP_SCRATCH_BYTES)
+    loop {
+        let app = t.tls.take_app_data()
+        if app.len() > 0u64 {
+            let events = try {
+                h2.feed(app.view_of())?
+            } catch {
+                e => {
+                    let err_tx = h2.take_tx()
+                    if err_tx.len() > 0u64 {
+                        t.tls.write_app_data(err_tx.view_of()) ?? ()
+                        flush_tls_tx(mut t.ch, mut t.tls, deadline_ns) ?? ()
+                    }
+                    t.reusable = false
+                    fail Error.from_http(e)
+                },
+            }
+            let ack_tx = h2.take_tx()
+            if ack_tx.len() > 0u64 {
+                try {
+                    t.tls.write_app_data(ack_tx.view_of())?
+                } catch {
+                    e => {
+                        t.reusable = false
+                        fail Error.from_tls(e)
+                    },
+                }
+                flush_tls_tx(mut t.ch, mut t.tls, deadline_ns)?
+            }
+            for ev in move events {
+                match move ev {
+                    .ResponseReceived { stream_id: sid, head, body } => {
+                        if sid == stream_id && head.status >= 200u16 {
+                            if body.len() > max_body_bytes {
+                                t.reusable = false
+                                fail Error.from_http(.BodyTooLarge)
+                            }
+                            let keep = h2.can_open_stream() && !t.tls.is_peer_closed()
+                            t.reusable = keep
+                            t.h2 = .Some(move h2)
+                            return ExchangeOutput {
+                                head,
+                                body,
+                                version: .Http2,
+                                new_tickets: t.tls.take_new_tickets(),
+                                resumed_tls: t.tls.is_resumed(),
+                                ech_accepted: t.tls.is_ech_accepted(),
+                            }
+                        }
+                    },
+                    .GoAway { last_stream_id, error_code } => {
+                        t.reusable = false
+                        if stream_id > last_stream_id || error_code != 0u32 {
+                            fail Error.io("HTTP/2 peer sent GOAWAY (code ${error_code})")
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if t.tls.is_peer_closed() {
+            t.reusable = false
+            fail Error.io("TLS peer closed HTTP/2 connection before response completed")
+        }
+        net_rx.clear()
+        let got = t.ch.recv_chunk(mut net_rx, deadline_ns)?
+        if got == 0u64 {
+            t.reusable = false
+            fail Error.io("TCP EOF before HTTP/2 response completed")
+        }
+        try {
+            t.tls.feed_network(net_rx.view_of())?
+        } catch {
+            e => {
+                t.reusable = false
+                fail Error.from_tls(e)
+            },
+        }
+        flush_tls_tx(mut t.ch, mut t.tls, deadline_ns)?
+    }
+}

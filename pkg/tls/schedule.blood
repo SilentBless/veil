@@ -1,0 +1,328 @@
+namespace veil.tls
+
+priv const TLS13_LABEL_PREFIX: [u8; 6] = [0x74u8, 0x6cu8, 0x73u8, 0x31u8, 0x33u8, 0x20u8] // "tls13 "
+
+/// RFC 8446 Section 7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` for both TLS 1.3 and QUIC (RFC 9001).
+pub fn hkdf_expand_label(
+    alg: signet.hash.Algorithm,
+    secret: [u8],
+    label: [u8],
+    context: [u8],
+    mut out: [u8],
+) -> () fails { Error } {
+    let out_len = out.len()
+    if out_len > 65535u64 || label.len() > 249u64 || context.len() > 255u64 {
+        fail Error.CryptoFailure
+    }
+    let full_label_len = 6u64 + label.len()
+    let hkdf_label: Vec<u8> = Vec.with_capacity(2u64 + 1u64 + full_label_len + 1u64 + context.len())
+    hkdf_label.push(((out_len >> 8) & 0xffu64).to_u8())
+    hkdf_label.push((out_len & 0xffu64).to_u8())
+    hkdf_label.push(full_label_len.to_u8())
+    for i in 0u64..6u64 { hkdf_label.push(TLS13_LABEL_PREFIX[i]) }
+    for i in 0u64..label.len() { hkdf_label.push(label[i]) }
+    hkdf_label.push(context.len().to_u8())
+    for i in 0u64..context.len() { hkdf_label.push(context[i]) }
+
+    match alg {
+        .Sha256 => {
+            try { signet.kdf.hkdf_expand_sha256(secret, hkdf_label.view_of(), mut out)? } catch {
+                _ => fail Error.CryptoFailure,
+            }
+        },
+        .Sha384 => {
+            try { signet.kdf.hkdf_expand_sha384(secret, hkdf_label.view_of(), mut out)? } catch {
+                _ => fail Error.CryptoFailure,
+            }
+        },
+        _ => fail Error.CryptoFailure,
+    }
+}
+
+/// RFC 8446 Section 7.1 `Derive-Secret(Secret, Label, Transcript-Hash)`.
+pub fn derive_secret_with_hash(
+    alg: signet.hash.Algorithm,
+    secret: [u8],
+    label: [u8],
+    transcript_hash: [u8],
+) -> Vec<u8> fails { Error } {
+    let hlen = alg.output_len()
+    if transcript_hash.len() != hlen { fail Error.CryptoFailure }
+    let out: Vec<u8> = Vec.with_capacity(hlen)
+    for _ in 0u64..hlen { out.push(0u8) }
+    hkdf_expand_label(alg, secret, label, transcript_hash, mut out[0..hlen])?
+    out
+}
+
+pub fn hkdf_extract_suite(alg: signet.hash.Algorithm, salt: [u8], ikm: [u8]) -> Vec<u8> fails { Error } {
+    match alg {
+        .Sha256 => {
+            let prk = signet.kdf.hkdf_extract_sha256(salt, ikm)
+            let out: Vec<u8> = Vec.with_capacity(32u64)
+            for i in 0u64..32u64 { out.push(prk[i]) }
+            signet.wipe(mut prk)
+            out
+        },
+        .Sha384 => {
+            let prk = signet.kdf.hkdf_extract_sha384(salt, ikm)
+            let out: Vec<u8> = Vec.with_capacity(48u64)
+            for i in 0u64..48u64 { out.push(prk[i]) }
+            signet.wipe(mut prk)
+            out
+        },
+        _ => fail Error.CryptoFailure,
+    }
+}
+
+/// Computes RFC 8446 Section 4.4.4 `Finished` verify_data = `HMAC(finished_key, Transcript-Hash)`.
+pub fn compute_finished_verify_data(
+    alg: signet.hash.Algorithm,
+    base_key: [u8],
+    transcript_hash: [u8],
+) -> Vec<u8> fails { Error } {
+    let hlen = alg.output_len()
+    let finished_key: Vec<u8> = Vec.with_capacity(hlen)
+    for _ in 0u64..hlen { finished_key.push(0u8) }
+    let fin_label = [0x66u8, 0x69u8, 0x6eu8, 0x69u8, 0x73u8, 0x68u8, 0x65u8, 0x64u8] // "finished"
+    hkdf_expand_label(alg, base_key, fin_label, [], mut finished_key[0..hlen])?
+
+    let out: Vec<u8> = Vec.with_capacity(hlen)
+    match alg {
+        .Sha256 => {
+            let tag = signet.mac.hmac_sha256(finished_key.view_of(), transcript_hash)
+            let b = tag.to_bytes()
+            for i in 0u64..32u64 { out.push(b[i]) }
+            signet.wipe(mut b)
+        },
+        .Sha384 => {
+            let tag = signet.mac.hmac_sha384(finished_key.view_of(), transcript_hash)
+            let b = tag.to_bytes()
+            for i in 0u64..48u64 { out.push(b[i]) }
+            signet.wipe(mut b)
+        },
+        _ => {
+            signet.wipe(mut finished_key[0..hlen])
+            fail Error.CryptoFailure
+        },
+    }
+    signet.wipe(mut finished_key[0..hlen])
+    out
+}
+
+/// Verifies peer `Finished` or PSK binder MAC in constant time (`signet.ct.eq`).
+pub fn verify_finished_ct(
+    alg: signet.hash.Algorithm,
+    base_key: [u8],
+    transcript_hash: [u8],
+    candidate: [u8],
+) -> () fails { Error } {
+    let expected = compute_finished_verify_data(alg, base_key, transcript_hash)?
+    let n = expected.len()
+    let ok = signet.ct.eq(expected.view_of(), candidate)
+    signet.wipe(mut expected[0..n])
+    if !ok {
+        fail Error.ProtocolAlert { alert: .DecryptError }
+    }
+}
+
+/// Directional traffic secret (`client_handshake_traffic_secret`, `server_application_traffic_secret_N`, etc.).
+/// Shared by both TCP TLS 1.3 record encryption and QUIC RFC 9001 packet/header protection.
+pub struct TrafficSecret {
+    pub suite: CipherSuite
+    pub secret: Vec<u8>
+}
+
+pub fn TrafficSecret.derive_tls_key_iv(ts: TrafficSecret) -> (Vec<u8>, [u8; 12]) fails { Error } {
+    let alg = ts.suite.hash_alg()
+    let klen = ts.suite.key_len()
+    let key: Vec<u8> = Vec.with_capacity(klen)
+    for _ in 0u64..klen { key.push(0u8) }
+    let iv = [0u8; 12]
+    hkdf_expand_label(alg, ts.secret.view_of(), [0x6bu8, 0x65u8, 0x79u8], [], mut key[0..klen])? // "key"
+    hkdf_expand_label(alg, ts.secret.view_of(), [0x69u8, 0x76u8], [], mut iv)? // "iv"
+    (key, iv)
+}
+
+/// RFC 9001 Section 5.1 QUIC packet protection key, 12-byte IV, and header protection key (`quic key`, `quic iv`, `quic hp`).
+pub fn TrafficSecret.derive_quic_keys(ts: TrafficSecret) -> (Vec<u8>, [u8; 12], Vec<u8>) fails { Error } {
+    let alg = ts.suite.hash_alg()
+    let klen = ts.suite.key_len()
+    let key: Vec<u8> = Vec.with_capacity(klen)
+    let hp: Vec<u8> = Vec.with_capacity(klen)
+    for _ in 0u64..klen {
+        key.push(0u8)
+        hp.push(0u8)
+    }
+    let iv = [0u8; 12]
+    let lbl_key = [0x71u8, 0x75u8, 0x69u8, 0x63u8, 0x20u8, 0x6bu8, 0x65u8, 0x79u8] // "quic key"
+    let lbl_iv = [0x71u8, 0x75u8, 0x69u8, 0x63u8, 0x20u8, 0x69u8, 0x76u8] // "quic iv"
+    let lbl_hp = [0x71u8, 0x75u8, 0x69u8, 0x63u8, 0x20u8, 0x68u8, 0x70u8] // "quic hp"
+    hkdf_expand_label(alg, ts.secret.view_of(), lbl_key, [], mut key[0..klen])?
+    hkdf_expand_label(alg, ts.secret.view_of(), lbl_iv, [], mut iv)?
+    hkdf_expand_label(alg, ts.secret.view_of(), lbl_hp, [], mut hp[0..klen])?
+    (key, iv, hp)
+}
+
+/// RFC 8446 Section 7.2 `KeyUpdate` next-generation application traffic secret (`"traffic upd"`).
+pub fn TrafficSecret.next_tls_generation(ts: TrafficSecret) -> TrafficSecret fails { Error } {
+    let alg = ts.suite.hash_alg()
+    let hlen = ts.suite.hash_len()
+    let next: Vec<u8> = Vec.with_capacity(hlen)
+    for _ in 0u64..hlen { next.push(0u8) }
+    // "traffic upd"
+    let lbl = [0x74u8, 0x72u8, 0x61u8, 0x66u8, 0x66u8, 0x69u8, 0x63u8, 0x20u8, 0x75u8, 0x70u8, 0x64u8]
+    hkdf_expand_label(alg, ts.secret.view_of(), lbl, [], mut next[0..hlen])?
+    TrafficSecret { suite: ts.suite, secret: move next }
+}
+
+/// RFC 9001 Section 6.1 QUIC key update (`"quic ku"`).
+pub fn TrafficSecret.next_quic_generation(ts: TrafficSecret) -> TrafficSecret fails { Error } {
+    let alg = ts.suite.hash_alg()
+    let hlen = ts.suite.hash_len()
+    let next: Vec<u8> = Vec.with_capacity(hlen)
+    for _ in 0u64..hlen { next.push(0u8) }
+    let lbl = [0x71u8, 0x75u8, 0x69u8, 0x63u8, 0x20u8, 0x6bu8, 0x75u8] // "quic ku"
+    hkdf_expand_label(alg, ts.secret.view_of(), lbl, [], mut next[0..hlen])?
+    TrafficSecret { suite: ts.suite, secret: move next }
+}
+
+pub fn TrafficSecret.wipe(mut ts: TrafficSecret) {
+    let n = ts.secret.len()
+    if n > 0u64 {
+        signet.wipe(mut ts.secret[0..n])
+    }
+}
+
+/// Full RFC 8446 Section 7.1 Key Schedule state machine (`Early -> Handshake -> Master`).
+pub struct KeySchedule {
+    pub suite: CipherSuite
+    current_secret: Vec<u8>
+    stage: u8
+}
+
+/// Initializes `Early Secret = HKDF-Extract(0^Hash.len, PSK_or_0^Hash.len)`.
+pub fn KeySchedule.new_early(suite: CipherSuite, psk: Option<[u8]>) -> KeySchedule fails { Error } {
+    let alg = suite.hash_alg()
+    let hlen = suite.hash_len()
+    let zero_salt: Vec<u8> = Vec.with_capacity(hlen)
+    for _ in 0u64..hlen { zero_salt.push(0u8) }
+    let early = match psk {
+        .Some(k) => hkdf_extract_suite(alg, zero_salt.view_of(), k)?,
+        .None => hkdf_extract_suite(alg, zero_salt.view_of(), zero_salt.view_of())?,
+    }
+    KeySchedule { suite, current_secret: move early, stage: 0u8 }
+}
+
+/// Derives PSK `binder_key` (`resumption` = `"res binder"`, `external` = `"ext binder"`) from Early Secret.
+pub fn KeySchedule.derive_binder_key(ks: KeySchedule, is_resumption: bool) -> Vec<u8> fails { Error } {
+    if ks.stage != 0u8 { fail Error.InvalidState }
+    let alg = ks.suite.hash_alg()
+    let empty_h = empty_transcript_hash(alg)?
+    let lbl = if is_resumption {
+        [0x72u8, 0x65u8, 0x73u8, 0x20u8, 0x62u8, 0x69u8, 0x6eu8, 0x64u8, 0x65u8, 0x72u8] // "res binder"
+    } else {
+        [0x65u8, 0x78u8, 0x74u8, 0x20u8, 0x62u8, 0x69u8, 0x6eu8, 0x64u8, 0x65u8, 0x72u8] // "ext binder"
+    }
+    derive_secret_with_hash(alg, ks.current_secret.view_of(), lbl, empty_h.view_of())?
+}
+
+/// Advances from `Early Secret` to `Handshake Secret` using `(EC)DHE` / `X25519MLKEM768` shared secret,
+/// and derives `(client_handshake_traffic_secret, server_handshake_traffic_secret)` over `Hash(ClientHello..ServerHello)`.
+pub fn KeySchedule.advance_to_handshake(
+    mut ks: KeySchedule,
+    shared_secret: [u8],
+    hello_transcript_hash: [u8],
+) -> (TrafficSecret, TrafficSecret) fails { Error } {
+    if ks.stage != 0u8 { fail Error.InvalidState }
+    let alg = ks.suite.hash_alg()
+    let empty_h = empty_transcript_hash(alg)?
+    let lbl_derived = [0x64u8, 0x65u8, 0x72u8, 0x69u8, 0x76u8, 0x65u8, 0x64u8] // "derived"
+    let derived = derive_secret_with_hash(alg, ks.current_secret.view_of(), lbl_derived, empty_h.view_of())?
+    let old_n = ks.current_secret.len()
+    signet.wipe(mut ks.current_secret[0..old_n])
+
+    let hs_secret = hkdf_extract_suite(alg, derived.view_of(), shared_secret)?
+    let dn = derived.len()
+    signet.wipe(mut derived[0..dn])
+
+    // "c hs traffic" / "s hs traffic"
+    let lbl_c = [0x63u8, 0x20u8, 0x68u8, 0x73u8, 0x20u8, 0x74u8, 0x72u8, 0x61u8, 0x66u8, 0x66u8, 0x69u8, 0x63u8]
+    let lbl_s = [0x73u8, 0x20u8, 0x68u8, 0x73u8, 0x20u8, 0x74u8, 0x72u8, 0x61u8, 0x66u8, 0x66u8, 0x69u8, 0x63u8]
+    let c_hs = derive_secret_with_hash(alg, hs_secret.view_of(), lbl_c, hello_transcript_hash)?
+    let s_hs = derive_secret_with_hash(alg, hs_secret.view_of(), lbl_s, hello_transcript_hash)?
+
+    ks.current_secret = move hs_secret
+    ks.stage = 1u8
+    (
+        TrafficSecret { suite: ks.suite, secret: move c_hs },
+        TrafficSecret { suite: ks.suite, secret: move s_hs },
+    )
+}
+
+/// Advances from `Handshake Secret` to `Master Secret` and derives `(client_application_traffic_secret_0, server_application_traffic_secret_0)`
+/// over `Hash(ClientHello..server Finished)`.
+pub fn KeySchedule.advance_to_master(
+    mut ks: KeySchedule,
+    server_finished_transcript_hash: [u8],
+) -> (TrafficSecret, TrafficSecret) fails { Error } {
+    if ks.stage != 1u8 { fail Error.InvalidState }
+    let alg = ks.suite.hash_alg()
+    let hlen = ks.suite.hash_len()
+    let empty_h = empty_transcript_hash(alg)?
+    let lbl_derived = [0x64u8, 0x65u8, 0x72u8, 0x69u8, 0x76u8, 0x65u8, 0x64u8] // "derived"
+    let derived = derive_secret_with_hash(alg, ks.current_secret.view_of(), lbl_derived, empty_h.view_of())?
+    let old_n = ks.current_secret.len()
+    signet.wipe(mut ks.current_secret[0..old_n])
+
+    let zeros: Vec<u8> = Vec.with_capacity(hlen)
+    for _ in 0u64..hlen { zeros.push(0u8) }
+    let master = hkdf_extract_suite(alg, derived.view_of(), zeros.view_of())?
+    let dn = derived.len()
+    signet.wipe(mut derived[0..dn])
+
+    // "c ap traffic" / "s ap traffic"
+    let lbl_c = [0x63u8, 0x20u8, 0x61u8, 0x70u8, 0x20u8, 0x74u8, 0x72u8, 0x61u8, 0x66u8, 0x66u8, 0x69u8, 0x63u8]
+    let lbl_s = [0x73u8, 0x20u8, 0x61u8, 0x70u8, 0x20u8, 0x74u8, 0x72u8, 0x61u8, 0x66u8, 0x66u8, 0x69u8, 0x63u8]
+    let c_ap = derive_secret_with_hash(alg, master.view_of(), lbl_c, server_finished_transcript_hash)?
+    let s_ap = derive_secret_with_hash(alg, master.view_of(), lbl_s, server_finished_transcript_hash)?
+
+    ks.current_secret = move master
+    ks.stage = 2u8
+    (
+        TrafficSecret { suite: ks.suite, secret: move c_ap },
+        TrafficSecret { suite: ks.suite, secret: move s_ap },
+    )
+}
+
+/// Derives `resumption_master_secret` over `Hash(ClientHello..client Finished)` after reaching `Master Secret`.
+pub fn KeySchedule.derive_resumption_master_secret(
+    ks: KeySchedule,
+    client_finished_transcript_hash: [u8],
+) -> Vec<u8> fails { Error } {
+    if ks.stage != 2u8 { fail Error.InvalidState }
+    let alg = ks.suite.hash_alg()
+    let lbl = [0x72u8, 0x65u8, 0x73u8, 0x20u8, 0x6du8, 0x61u8, 0x73u8, 0x74u8, 0x65u8, 0x72u8] // "res master"
+    derive_secret_with_hash(alg, ks.current_secret.view_of(), lbl, client_finished_transcript_hash)?
+}
+
+/// RFC 8446 Section 4.6.1 per-ticket PSK = `HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, Hash.length)`.
+pub fn derive_ticket_psk(
+    suite: CipherSuite,
+    resumption_master_secret: [u8],
+    ticket_nonce: [u8],
+) -> Vec<u8> fails { Error } {
+    let alg = suite.hash_alg()
+    let hlen = suite.hash_len()
+    let out: Vec<u8> = Vec.with_capacity(hlen)
+    for _ in 0u64..hlen { out.push(0u8) }
+    let lbl = [0x72u8, 0x65u8, 0x73u8, 0x75u8, 0x6du8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8] // "resumption"
+    hkdf_expand_label(alg, resumption_master_secret, lbl, ticket_nonce, mut out[0..hlen])?
+    out
+}
+
+pub fn KeySchedule.wipe(mut ks: KeySchedule) {
+    let n = ks.current_secret.len()
+    if n > 0u64 {
+        signet.wipe(mut ks.current_secret[0..n])
+    }
+}

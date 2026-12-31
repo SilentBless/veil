@@ -1,0 +1,397 @@
+namespace veil
+
+priv const QUIC_POLL_WAIT_CAP_NS: u64 = 25000000u64
+priv const H3_STREAM_READ_CHUNK_BYTES: u64 = 262144u64
+priv const QUIC_DEFAULT_CID_LEN: u64 = 8u64
+
+pub struct Http3Transport {
+    pub key: str
+    pub udp: UdpChannel
+    pub quic: veil.quic.Connection
+    pub h3: veil.http.Http3Connection
+    pub opened_uni_streams: u64 = 0u64
+    pub ech_accepted: bool = false
+    pub reusable: bool = true
+}
+
+pub fn Http3Transport.close(mut t: Http3Transport) needs { std.sys.Net, std.sys.Poll } {
+    t.reusable = false
+    t.quic.close(true, 0u64, b"") ?? ()
+    if (try t.quic.poll_transmit(0u64)) is .Ok(.Some(dgram)) {
+        t.udp.send_datagram(dgram.view_of()) ?? ()
+    }
+    t.quic.wipe()
+    t.udp.close()
+}
+
+pub fn Http3Transport.can_reuse(t: Http3Transport) -> bool {
+    t.reusable && t.quic.is_established() && t.h3.is_open()
+}
+
+/// Flushes pending HTTP/3 stream writes into QUIC, opening any client unidirectional streams `(2, 6, 10, 14)` on demand.
+fn flush_h3_writes_to_quic(
+    mut quic: veil.quic.Connection,
+    mut h3: veil.http.Http3Connection,
+    mut opened_uni_streams: u64,
+) -> () fails { Error } {
+    try {
+        h3.queue_grease_uni_stream_if_allowed(quic.peer_max_streams_uni())?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    let writes = h3.take_writes()
+    for w in move writes {
+        if (w.stream_id & 2u64) != 0u64 {
+            let needed_count = ((w.stream_id - 2u64) / 4u64) + 1u64
+            while opened_uni_streams < needed_count {
+                let _ = try {
+                    quic.open_stream(false)?
+                } catch {
+                    e => fail Error.from_quic(e),
+                }
+                opened_uni_streams += 1u64
+            }
+        }
+        try {
+            quic.stream_send(w.stream_id, w.data.view_of(), w.fin)?
+        } catch {
+            e => fail Error.from_quic(e),
+        }
+    }
+}
+
+priv fn drain_udp_into_quic(
+    mut udp: UdpChannel,
+    mut quic: veil.quic.Connection,
+    mut events: Vec<veil.quic.Event>,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let received_any = false
+    loop {
+        let .Some(rx_dgram) = udp.try_recv_datagram()? else {
+            break
+        }
+        received_any = true
+        let batch = try {
+            quic.on_datagram(rx_dgram.view_of(), mono_now_ns())?
+        } catch {
+            e => fail Error.from_quic(e),
+        }
+        for ev in move batch {
+            events.push(move ev)
+        }
+    }
+    received_any
+}
+
+priv fn pump_quic_step(
+    mut udp: UdpChannel,
+    mut quic: veil.quic.Connection,
+    deadline_ns: u64,
+) -> Vec<veil.quic.Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let now = mono_now_ns()
+        let next_pkt = try {
+            quic.poll_transmit(now)?
+        } catch {
+            e => fail Error.from_quic(e),
+        }
+        let .Some(dgram) = next_pkt else {
+            break
+        }
+        udp.send_datagram(dgram.view_of())?
+    }
+
+    let events: Vec<veil.quic.Event> = Vec.new()
+    if drain_udp_into_quic(mut udp, mut quic, mut events)? {
+        return events
+    }
+
+    let now = mono_now_ns()
+    if now >= deadline_ns {
+        fail Error.timeout()
+    }
+    let wait_ns = deadline_ns - now
+    if quic.next_timeout_ns() is .Some(qt) {
+        if qt <= now {
+            try {
+                quic.on_timeout(now)?
+            } catch {
+                e => fail Error.from_quic(e),
+            }
+            return events
+        }
+        if qt - now < wait_ns {
+            wait_ns = qt - now
+        }
+    }
+    if wait_ns > QUIC_POLL_WAIT_CAP_NS {
+        wait_ns = QUIC_POLL_WAIT_CAP_NS
+    }
+    udp.wait_readable(wait_ns)?
+    let _ = drain_udp_into_quic(mut udp, mut quic, mut events)?
+    let after = mono_now_ns()
+    if quic.next_timeout_ns() is .Some(qt) && after >= qt {
+        try {
+            quic.on_timeout(after)?
+        } catch {
+            e => fail Error.from_quic(e),
+        }
+    }
+    events
+}
+
+priv fn feed_quic_events_to_h3(
+    mut quic: veil.quic.Connection,
+    mut h3: veil.http.Http3Connection,
+    events: [veil.quic.Event],
+) -> Vec<veil.http.H3Event> fails { Error } {
+    let out: Vec<veil.http.H3Event> = Vec.new()
+    let seen: Set<u64> = Set.new()
+    for ev in events {
+        match ev {
+            .StreamReadable { stream_id } => {
+                if !seen.insert(stream_id) {
+                    continue
+                }
+                loop {
+                    let (bytes, fin) = try {
+                        quic.stream_recv(stream_id, H3_STREAM_READ_CHUNK_BYTES)?
+                    } catch {
+                        e => fail Error.from_quic(e),
+                    }
+                    if bytes.len() == 0u64 && !fin {
+                        break
+                    }
+                    let h3_evs = try {
+                        h3.feed_stream(stream_id, bytes.view_of(), fin)?
+                    } catch {
+                        e => fail Error.from_http(e),
+                    }
+                    for he in move h3_evs {
+                        out.push(move he)
+                    }
+                    if fin {
+                        break
+                    }
+                }
+            },
+            .ConnectionClosed { is_app: _, error_code } => {
+                if error_code != 0u64 {
+                    fail Error.io("QUIC peer closed connection (code ${error_code})")
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn dial_http3(
+    pool_key: str,
+    host: str,
+    port: u16,
+    profile: veil.browser.Profile,
+    roots: veil.pki.TrustStore,
+    ech_configs: Option<Vec<u8>>,
+    require_ech: bool,
+    deadline_ns: u64,
+) -> Http3Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    let addrs = resolve_host_addrs(host, port)?
+    let udp = UdpChannel.bind_for_peer(addrs[0])?
+    let seed_tls = try {
+        random_seed32()?
+    } catch {
+        e => {
+            udp.close()
+            fail e
+        },
+    }
+    let seed_cids = try {
+        random_seed32()?
+    } catch {
+        e => {
+            udp.close()
+            fail e
+        },
+    }
+    let seed_grease = try {
+        random_seed32()?
+    } catch {
+        e => {
+            udp.close()
+            fail e
+        },
+    }
+    let scid = try {
+        veil.quic.ConnectionId.from_slice(seed_cids[0..QUIC_DEFAULT_CID_LEN])?
+    } catch {
+        e => {
+            udp.close()
+            fail Error.from_quic(e)
+        },
+    }
+    let dcid = try {
+        veil.quic.ConnectionId.from_slice(seed_cids[QUIC_DEFAULT_CID_LEN..(2u64 * QUIC_DEFAULT_CID_LEN)])?
+    } catch {
+        e => {
+            udp.close()
+            fail Error.from_quic(e)
+        },
+    }
+    let tp_seed = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut tp_seed, seed_grease[0..16])
+    let h3_seed = signet.hash.sha256(seed_grease[16..32])
+
+    let local_tp = match profile.kind.family() {
+        .Chrome => veil.quic.TransportParams.chrome_seeded(scid, tp_seed),
+        .Firefox => veil.quic.TransportParams.firefox_seeded(scid, tp_seed),
+        .Safari => veil.quic.TransportParams.safari_seeded(scid, tp_seed),
+        .Custom => {
+            let custom_tp = profile.quic_tp.clone()
+            custom_tp.initial_scid = .Some(scid)
+            move custom_tp
+        },
+    }
+    let h3_spec = match profile.kind.family() {
+        .Chrome => veil.http.H3FingerprintSpec.chrome_seeded(h3_seed),
+        .Firefox => veil.http.H3FingerprintSpec.firefox(),
+        .Safari => veil.http.H3FingerprintSpec.safari(),
+        .Custom => profile.h3.clone(),
+    }
+    let sni_opt: Option<str> = if (try std.sys.IpAddr.parse(host)) is .Ok(_) {
+        .None
+    } else {
+        .Some(host.clone())
+    }
+    let tls_cfg = veil.tls.ClientConfig {
+        spec: profile.tls.clone(),
+        server_name: sni_opt,
+        alpn_override: .Some(["h3"].to_vec()),
+        roots: roots.clone(),
+        verify_opts: veil.pki.VerifyOptions.chrome_server(wall_unix_sec()),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: wall_unix_ms(),
+        ech_config_list: ech_configs.clone(),
+        require_ech,
+        local_alps_settings: .None,
+    }
+    let quic = try {
+        veil.quic.Connection.connect(
+            tls_cfg,
+            veil.tls.ClientRandomMaterial.from_seed(seed_tls),
+            scid,
+            dcid,
+            local_tp,
+            mono_now_ns(),
+        )?
+    } catch {
+        e => {
+            udp.close()
+            fail Error.from_quic(e)
+        },
+    }
+    let h3 = veil.http.Http3Connection.new_client(h3_spec)
+    let transport = Http3Transport {
+        key: pool_key.clone(),
+        udp: move udp,
+        quic: move quic,
+        h3: move h3,
+        opened_uni_streams: 0u64,
+        ech_accepted: false,
+        reusable: true,
+    }
+    try {
+        while !transport.quic.is_established() {
+            let qevs = pump_quic_step(mut transport.udp, mut transport.quic, deadline_ns)?
+            let _ = feed_quic_events_to_h3(mut transport.quic, mut transport.h3, qevs.view_of())?
+        }
+        transport.ech_accepted = transport.quic.is_ech_accepted()
+        flush_h3_writes_to_quic(mut transport.quic, mut transport.h3, mut transport.opened_uni_streams)?
+    } catch {
+        e => {
+            transport.close()
+            fail e
+        },
+    }
+    transport
+}
+
+pub fn Http3Transport.exchange(
+    mut t: Http3Transport,
+    req_head: veil.http.RequestHead,
+    req_body: [u8],
+    max_body_bytes: u64,
+    deadline_ns: u64,
+) -> ExchangeOutput needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let bidi_id = try {
+        t.quic.open_stream(true)?
+    } catch {
+        e => {
+            t.reusable = false
+            fail Error.from_quic(e)
+        },
+    }
+    try {
+        t.h3.open_request(bidi_id, req_head, req_body)?
+    } catch {
+        e => {
+            t.reusable = false
+            fail Error.from_http(e)
+        },
+    }
+    flush_h3_writes_to_quic(mut t.quic, mut t.h3, mut t.opened_uni_streams)?
+
+    loop {
+        let qevs = try {
+            pump_quic_step(mut t.udp, mut t.quic, deadline_ns)?
+        } catch {
+            e => {
+                t.reusable = false
+                fail e
+            },
+        }
+        let h3_evs = try {
+            feed_quic_events_to_h3(mut t.quic, mut t.h3, qevs.view_of())?
+        } catch {
+            e => {
+                t.reusable = false
+                fail e
+            },
+        }
+        flush_h3_writes_to_quic(mut t.quic, mut t.h3, mut t.opened_uni_streams)?
+
+        for ev in move h3_evs {
+            match move ev {
+                .ResponseReceived { stream_id, head, body } => {
+                    if stream_id == bidi_id && head.status >= 200u16 {
+                        if body.len() > max_body_bytes {
+                            t.reusable = false
+                            fail Error.from_http(.BodyTooLarge)
+                        }
+                        t.reusable = t.quic.is_established() && t.h3.is_open()
+                        return ExchangeOutput {
+                            head,
+                            body,
+                            version: .Http3,
+                            ech_accepted: t.ech_accepted,
+                        }
+                    }
+                },
+                .GoAway { id } => {
+                    t.reusable = false
+                    if bidi_id >= id {
+                        fail Error.io("HTTP/3 peer refused stream via GOAWAY")
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !t.quic.is_established() {
+            t.reusable = false
+            fail Error.io("QUIC connection closed before HTTP/3 response completed")
+        }
+    }
+}

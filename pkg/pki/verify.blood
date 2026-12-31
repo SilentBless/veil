@@ -1,0 +1,264 @@
+namespace veil.pki
+
+@derive(Copy, Eq)
+pub enum KeyPurpose {
+    ServerAuth
+    ClientAuth
+}
+
+pub struct TrustStore {
+    priv anchors: Vec<Cert>
+}
+
+pub fn TrustStore.new() -> TrustStore {
+    TrustStore { anchors: Vec.new() }
+}
+
+pub fn TrustStore.add_der(mut store: TrustStore, der: [u8]) fails { Error } {
+    store.anchors.push(Cert.from_der(der)?)
+}
+
+pub fn TrustStore.add_pem_bundle(mut store: TrustStore, pem: [u8]) fails { Error } {
+    let blocks = parse_pem_cert_chain(pem)?
+    let parsed: Vec<Cert> = Vec.new()
+    for b in blocks {
+        parsed.push(Cert.from_der(b)?)
+    }
+    for c in parsed {
+        store.anchors.push(c.clone())
+    }
+}
+
+pub fn TrustStore.len(store: TrustStore) -> u64 {
+    store.anchors.len()
+}
+
+@derive(Copy)
+pub struct VerifyOptions {
+    pub now_unix: i64
+    pub purpose: KeyPurpose
+    pub require_sct: bool
+    pub max_name_constraint_checks: u64
+}
+
+pub fn VerifyOptions.chrome_server(now_unix: i64) -> VerifyOptions {
+    VerifyOptions {
+        now_unix,
+        purpose: .ServerAuth,
+        require_sct: false,
+        max_name_constraint_checks: 100000u64,
+    }
+}
+
+pub fn VerifyOptions.chrome_client(now_unix: i64) -> VerifyOptions {
+    VerifyOptions {
+        now_unix,
+        purpose: .ClientAuth,
+        require_sct: false,
+        max_name_constraint_checks: 100000u64,
+    }
+}
+
+priv fn key_strength(k: SubjectPublicKey) fails { Error } {
+    if k is .Rsa { n, .. } {
+        let start = 0u64
+        while start < n.len() && n[start] == 0u8 {
+            start += 1u64
+        }
+        let bytes = n.len() - start
+        if bytes < 256u64 || (bytes == 256u64 && n[start] < 128u8) {
+            fail Error.WeakRsaModulus
+        }
+    }
+}
+
+priv fn check_signature(k: SubjectPublicKey, alg: SigAlg, msg: [u8], sig: [u8]) fails { Error } {
+    key_strength(k)?
+    match (k, alg) {
+        (.Ed25519(pk), .Ed25519) => {
+            if sig.len() != 64u64 {
+                fail Error.InvalidSignature
+            }
+            let rs = [0u8; 64]
+            copy_exact(sig, mut rs)?
+            try { signet.curve.ed25519_verify(pk, msg, rs)? } catch { _ => fail Error.InvalidSignature }
+        },
+        (.P256(pk), .EcdsaP256Sha256) => {
+            let rs = [0u8; 64]
+            try {
+                signet.encoding.ecdsa_sig_from_der(sig, 32u64, mut rs)?
+                signet.curve.p256_ecdsa_verify_sha256(pk, msg, rs)?
+            } catch {
+                _ => fail Error.InvalidSignature,
+            }
+        },
+        (.P384(pk), .EcdsaP384Sha384) => {
+            let rs = [0u8; 96]
+            try {
+                signet.encoding.ecdsa_sig_from_der(sig, 48u64, mut rs)?
+                signet.curve.p384_ecdsa_verify_sha384(pk, msg, rs)?
+            } catch {
+                _ => fail Error.InvalidSignature,
+            }
+        },
+        (.Rsa { n, e }, _) => {
+            let h: signet.hash.Algorithm = match alg {
+                .RsaPkcs1Sha256 | .RsaPssSha256 => .Sha256,
+                .RsaPkcs1Sha384 | .RsaPssSha384 => .Sha384,
+                .RsaPkcs1Sha512 | .RsaPssSha512 => .Sha512,
+                _ => fail Error.InvalidSignature,
+            }
+            try {
+                let key = signet.rsa.PublicKey.from_components(n, e)?
+                if alg is .RsaPssSha256 | .RsaPssSha384 | .RsaPssSha512 {
+                    signet.rsa.rsa_pss_verify_salt_len(key, h, msg, sig, .Some(h.output_len()))?
+                } else {
+                    signet.rsa.rsa_pkcs1v15_verify(key, h, msg, sig)?
+                }
+            } catch {
+                _ => fail Error.InvalidSignature,
+            }
+        },
+        _ => fail Error.InvalidSignature,
+    }
+}
+
+priv fn scheme_alg(tls_scheme: u16) -> SigAlg fails { Error } {
+    match tls_scheme {
+        0x0807u16 => .Ed25519,
+        0x0403u16 => .EcdsaP256Sha256,
+        0x0503u16 => .EcdsaP384Sha384,
+        0x0804u16 | 0x0809u16 => .RsaPssSha256,
+        0x0805u16 | 0x080au16 => .RsaPssSha384,
+        0x0806u16 | 0x080bu16 => .RsaPssSha512,
+        _ => fail Error.UnsupportedSignatureAlgorithm,
+    }
+}
+
+pub fn verify_transcript_signature(spki: SubjectPublicKey, tls_scheme: u16, msg: [u8], sig: [u8]) fails { Error } {
+    check_signature(spki, scheme_alg(tls_scheme)?, msg, sig)?
+}
+
+priv fn signed_by(cert: Cert, alg: SigAlg, msg: [u8], sig: [u8]) fails { Error } {
+    if cert.restriction.rsa_pss_only && !(alg is .RsaPssSha256 | .RsaPssSha384 | .RsaPssSha512) {
+        fail Error.InvalidSignature
+    }
+    if cert.restriction.rsa_pss_alg is .Some(restriction) && restriction != alg {
+        fail Error.InvalidSignature
+    }
+    check_signature(cert.spki, alg, msg, sig)?
+}
+
+// A certificate carries restrictions that raw RSA components cannot express.
+pub fn Cert.verify_transcript_signature(cert: Cert, tls_scheme: u16, msg: [u8], sig: [u8]) fails { Error } {
+    let pss_key = tls_scheme >= 0x0809u16 && tls_scheme <= 0x080bu16
+    if cert.restriction.rsa_pss_only != pss_key {
+        fail Error.InvalidSignature
+    }
+    signed_by(cert, scheme_alg(tls_scheme)?, msg, sig)?
+}
+
+priv fn current(c: Cert, opts: VerifyOptions) fails { Error } {
+    key_strength(c.spki)?
+    if c.validity.not_before > opts.now_unix {
+        fail Error.NotYetValid
+    }
+    if c.validity.not_after < opts.now_unix {
+        fail Error.Expired
+    }
+    if c.eku.present && ((opts.purpose == .ServerAuth && !c.eku.server_auth) || (opts.purpose == .ClientAuth && !c.eku.client_auth)) {
+        fail Error.InvalidExtendedKeyUsage
+    }
+}
+
+priv fn issuer(child: Cert, ca: Cert, path: [Cert], depth: u64, count: u64, opts: VerifyOptions, mut budget: u64) fails { Error } {
+    if !child.issuer_der.eq(ca.subject_der) {
+        fail Error.UntrustedIssuer
+    }
+    current(ca, opts)?
+    if !ca.basic.present {
+        fail Error.MissingBasicConstraints
+    }
+    if !ca.basic.is_ca {
+        fail Error.NotACa
+    }
+    if !ca.usage.key_cert_sign {
+        fail Error.MissingKeyUsage
+    }
+    if ca.basic.path_len is .Some(limit) && count > limit.to_u64() {
+        fail Error.PathLengthExceeded
+    }
+    signed_by(ca, child.sig_alg, child.tbs_der, child.signature)?
+    if !ca.constraints.is_empty() {
+        for i in 0u64..depth {
+            let c = path[i]
+            if i != 0u64 && c.issuer_der.eq(c.subject_der) {
+                continue
+            }
+            for s in c.sans {
+                check_subtrees(s, ca.constraints.excluded, true, mut budget)?
+                check_subtrees(s, ca.constraints.permitted, false, mut budget)?
+            }
+        }
+    }
+}
+
+pub fn verify_chain(chain_ders: [Vec<u8>], host: Option<str>, roots: TrustStore, opts: VerifyOptions) -> Cert fails { Error } {
+    if chain_ders.len() == 0u64 {
+        fail Error.EmptyChain
+    }
+    let path: Vec<Cert> = Vec.with_capacity(chain_ders.len())
+    for der in chain_ders {
+        path.push(Cert.from_der(der)?)
+    }
+    let leaf = path[0]
+    current(leaf, opts)?
+    if !leaf.usage.digital_signature {
+        fail Error.MissingKeyUsage
+    }
+    if !leaf.eku.present {
+        fail Error.InvalidExtendedKeyUsage
+    }
+    if opts.require_sct && !leaf.has_sct() {
+        fail Error.MissingSct
+    }
+    if host is .Some(h) {
+        if leaf.sans.len() == 0u64 {
+            fail Error.MissingSubjectAltName
+        }
+        if !host_matches(leaf, h) {
+            fail Error.HostnameMismatch
+        }
+    }
+    let count = 0u64
+    let budget = opts.max_name_constraint_checks
+    for i in 1u64..path.len() {
+        issuer(path[i - 1u64], path[i], path, i, count, opts, mut budget)?
+        if !path[i].issuer_der.eq(path[i].subject_der) {
+            count += 1u64
+        }
+    }
+    let last = path[path.len() - 1u64]
+    let err = Error.UntrustedIssuer
+    for root in roots.anchors {
+        if root.tbs_der.eq(last.tbs_der) && root.signature.eq(last.signature) {
+            if root.subject_der.eq(root.issuer_der) {
+                signed_by(root, root.sig_alg, root.tbs_der, root.signature)?
+            }
+            return leaf.clone()
+        }
+        if last.issuer_der.eq(root.subject_der) {
+            let result = try issuer(last, root, path, path.len(), count, opts, mut budget)
+            match result {
+                .Ok(_) => return leaf.clone(),
+                .Err(e) => {
+                    if e == Error.NameConstraintBudgetExceeded {
+                        fail e
+                    }
+                    err = e
+                },
+            }
+        }
+    }
+    fail err
+}

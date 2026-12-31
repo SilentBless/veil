@@ -1,0 +1,599 @@
+namespace veil.tls
+
+pub struct ClientConfig {
+    pub spec: ClientHelloSpec
+    pub server_name: Option<str>
+    pub alpn_override: Option<Vec<str>>
+    pub roots: veil.pki.TrustStore
+    pub verify_opts: veil.pki.VerifyOptions
+    pub client_cert_chain: Vec<Vec<u8>>
+    pub client_signing_key: Option<veil.pki.SigningKey>
+    pub resumption: Option<ResumptionTicket>
+    pub quic_transport_params: Option<Vec<u8>>
+    pub now_ms: u64
+    pub ech_config_list: Option<Vec<u8>> = .None
+    pub require_ech: bool = false
+    pub local_alps_settings: Option<Vec<u8>> = .None
+}
+
+pub struct ServerConfig {
+    pub cert_chain: Vec<Vec<u8>>
+    pub signing_key: veil.pki.SigningKey
+    pub alpn_protocols: Vec<str>
+    pub supported_groups: Vec<NamedGroup>
+    pub cert_compression: Option<veil.pki.CertCompressionAlg>
+    pub client_ca_roots: Option<veil.pki.TrustStore>
+    pub verify_opts: veil.pki.VerifyOptions
+    pub ticket_stek: Option<[u8; 32]>
+    pub quic_transport_params: Option<Vec<u8>>
+    pub now_ms: u64
+    pub ech_keys: Vec<EchServerKey> = Vec.new()
+    pub ocsp_staple: Option<Vec<u8>> = .None
+    pub sct_staple: Option<Vec<u8>> = .None
+    pub alps_settings: Option<Vec<u8>> = .None
+}
+
+pub struct EngineTxChunk {
+    pub level: EncryptionLevel
+    pub bytes: Vec<u8>
+}
+
+pub struct EngineStepOutput {
+    pub tx: Vec<EngineTxChunk> = Vec.new()
+    pub rx_secret: Option<(EncryptionLevel, TrafficSecret)> = .None
+    pub tx_secret: Option<(EncryptionLevel, TrafficSecret)> = .None
+    pub handshake_complete: bool = false
+    pub negotiated_alpn: Option<str> = .None
+    pub negotiated_suite: Option<CipherSuite> = .None
+    pub peer_quic_tp: Option<Vec<u8>> = .None
+    pub observed_client_hello: Option<ObservedClientHello> = .None
+    pub new_tickets: Vec<ResumptionTicket> = Vec.new()
+    pub resumed_psk: bool = false
+    pub peer_record_size_limit: Option<u16> = .None
+    pub ech_accepted: bool = false
+    pub ech_retry_configs: Option<Vec<u8>> = .None
+    pub peer_alps_settings: Option<Vec<u8>> = .None
+    pub peer_ocsp: Option<veil.pki.OcspSummary> = .None
+    pub peer_scts: Vec<veil.pki.SctEntry> = Vec.new()
+}
+
+struct ExchangeMaterial {
+    montgomery: [u8; 32]
+    p256: [u8; 32]
+    p384: [u8; 48]
+    kem_d: [u8; 32]
+    kem_z: [u8; 32]
+    hybrid_x: [u8; 32]
+}
+
+fn exchange_material(mut rng: signet.drbg.ChaCha20Drbg) -> ExchangeMaterial {
+    let x = [0u8; 32]
+    let p = [0u8; 32]
+    let q = [0u8; 48]
+    let d = [0u8; 32]
+    let z = [0u8; 32]
+    let h = [0u8; 32]
+    rng.fill(mut x)
+    rng.fill(mut p)
+    rng.fill(mut q)
+    rng.fill(mut d)
+    rng.fill(mut z)
+    rng.fill(mut h)
+    while (try signet.curve.p256_public_key(p)) is .Err(_) {
+        rng.fill(mut p)
+    }
+    while (try signet.curve.p384_public_key(q)) is .Err(_) {
+        rng.fill(mut q)
+    }
+    ExchangeMaterial {
+        montgomery: x,
+        p256: p,
+        p384: q,
+        kem_d: d,
+        kem_z: z,
+        hybrid_x: h,
+    }
+}
+
+fn ExchangeMaterial.wipe(mut k: ExchangeMaterial) {
+    signet.wipe(mut k.montgomery)
+    signet.wipe(mut k.p256)
+    signet.wipe(mut k.p384)
+    signet.wipe(mut k.kem_d)
+    signet.wipe(mut k.kem_z)
+    signet.wipe(mut k.hybrid_x)
+}
+
+pub struct ClientRandomMaterial {
+    random: [u8; 32]
+    inner_random: [u8; 32]
+    ech_ikm: [u8; 32]
+    session_id: [u8; 32]
+    grease: [u8; 32]
+    first: ExchangeMaterial
+    retry: ExchangeMaterial
+}
+
+pub struct ServerRandomMaterial {
+    random: [u8; 32]
+    cookie: [u8; 32]
+    exchange: ExchangeMaterial
+    ticket_prefix: [u8; 16]
+    age_key: [u8; 32]
+}
+
+pub fn ClientRandomMaterial.from_seed(seed: [u8; 32]) -> ClientRandomMaterial {
+    let role_seed = signet.mac.hmac_sha256(seed, b"veil client random material").to_bytes()
+    let r = signet.drbg.ChaCha20Drbg.from_seed(role_seed)
+    signet.wipe(mut role_seed)
+    let random = [0u8; 32]
+    let session_id = [0u8; 32]
+    let grease = [0u8; 32]
+    r.fill(mut random)
+    r.fill(mut session_id)
+    r.fill(mut grease)
+    let first = exchange_material(mut r)
+    let retry = exchange_material(mut r)
+    let inner_random = [0u8; 32]
+    let ech_ikm = [0u8; 32]
+    r.fill(mut inner_random)
+    r.fill(mut ech_ikm)
+    r.wipe()
+    ClientRandomMaterial {
+        random,
+        inner_random,
+        ech_ikm,
+        session_id,
+        grease,
+        first,
+        retry,
+    }
+}
+
+pub fn ServerRandomMaterial.from_seed(seed: [u8; 32]) -> ServerRandomMaterial {
+    let role_seed = signet.mac.hmac_sha256(seed, b"veil server random material").to_bytes()
+    let r = signet.drbg.ChaCha20Drbg.from_seed(role_seed)
+    signet.wipe(mut role_seed)
+    let random = [0u8; 32]
+    let cookie = [0u8; 32]
+    let ticket_prefix = [0u8; 16]
+    let age_key = [0u8; 32]
+    r.fill(mut random)
+    r.fill(mut cookie)
+    r.fill(mut ticket_prefix)
+    r.fill(mut age_key)
+    let exchange = exchange_material(mut r)
+    r.wipe()
+    ServerRandomMaterial {
+        random,
+        cookie,
+        exchange,
+        ticket_prefix,
+        age_key,
+    }
+}
+
+fn public_share(k: ExchangeMaterial, g: NamedGroup, mut dk: [u8; 2432]) -> Vec<u8> fails { Error } {
+    try {
+        match g {
+            .X25519 => signet.curve.x25519_public_key(k.montgomery).to_vec(),
+            .Secp256r1 => signet.curve.p256_public_key(k.p256)?.to_vec(),
+            .Secp384r1 => signet.curve.p384_public_key(k.p384)?.to_vec(),
+            .X25519MlKem768 => {
+                let ek = [0u8; 1216]
+                signet.pqc.x25519_mlkem768_keygen(k.kem_d, k.kem_z, k.hybrid_x, mut ek, mut dk)
+                ek.to_vec()
+            },
+        }
+    } catch {
+        _ => fail Error.CryptoFailure,
+    }
+}
+
+fn classical_secret(k: ExchangeMaterial, g: NamedGroup, peer: [u8]) -> Vec<u8> fails { Error } {
+    try {
+        match g {
+            .X25519 => {
+                if peer.len() != 32u64 {
+                    fail illegal()
+                }
+                let p = [0u8; 32]
+                let _ = std.slice.copy_bytes(mut p, peer)
+                signet.curve.x25519(k.montgomery, p)?.to_vec()
+            },
+            .Secp256r1 => {
+                if peer.len() != 65u64 || peer[0] != 4u8 {
+                    fail illegal()
+                }
+                signet.curve.p256_ecdh(k.p256, peer)?.to_vec()
+            },
+            .Secp384r1 => {
+                if peer.len() != 97u64 || peer[0] != 4u8 {
+                    fail illegal()
+                }
+                signet.curve.p384_ecdh(k.p384, peer)?.to_vec()
+            },
+            .X25519MlKem768 => fail illegal(),
+        }
+    } catch {
+        _ => fail illegal(),
+    }
+}
+
+fn client_secret(k: ExchangeMaterial, dk: [u8; 2432], g: NamedGroup, peer: [u8]) -> Vec<u8> fails { Error } {
+    if g != .X25519MlKem768 {
+        return classical_secret(k, g, peer)?
+    }
+    if peer.len() != 1120u64 {
+        fail illegal()
+    }
+    let ct = [0u8; 1120]
+    let _ = std.slice.copy_bytes(mut ct, peer)
+    try {
+        signet.pqc.x25519_mlkem768_decaps(dk, ct)?.to_vec()
+    } catch {
+        _ => fail illegal(),
+    }
+}
+
+fn server_exchange(k: ExchangeMaterial, g: NamedGroup, peer: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    if g != .X25519MlKem768 {
+        let unused = [0u8; 2432]
+        return (public_share(k, g, mut unused)?, classical_secret(k, g, peer)?)
+    }
+    if peer.len() != 1216u64 {
+        fail illegal()
+    }
+    let ek = [0u8; 1216]
+    let _ = std.slice.copy_bytes(mut ek, peer)
+    let ct = [0u8; 1120]
+    let shared = try {
+        signet.pqc.x25519_mlkem768_encaps(ek, k.kem_d, k.hybrid_x, mut ct)?
+    } catch {
+        _ => fail illegal(),
+    }
+    (ct.to_vec(), shared.to_vec())
+}
+
+fn unexpected() -> Error {
+    Error.ProtocolAlert { alert: .UnexpectedMessage }
+}
+
+fn handshake_failure() -> Error {
+    Error.ProtocolAlert { alert: .HandshakeFailure }
+}
+
+fn ext_data(exts: [RawExtension], id: u16) -> Option<[u8]> from { exts } {
+    for i in 0u64..exts.len() {
+        if exts[i].ext_type == id {
+            return .Some(exts[i].data.view_of())
+        }
+    }
+    .None
+}
+
+fn required_ext(exts: [RawExtension], id: u16) -> [u8] from { exts } fails { Error } {
+    let .Some(b) = ext_data(exts, id) else {
+        fail Error.ProtocolAlert { alert: .MissingExtension }
+    }
+    b
+}
+
+fn has_word(words: [u16], value: u16) -> bool {
+    for w in words {
+        if w == value {
+            return true
+        }
+    }
+    false
+}
+
+fn has_protocol(names: [str], name: str) -> bool {
+    for s in names {
+        if s == name {
+            return true
+        }
+    }
+    false
+}
+
+fn frame_bytes(kind: u8, body: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    write_handshake_msg(kind, body, mut out)?
+    out
+}
+
+fn wipe_vec(mut v: Vec<u8>) {
+    let n = v.len()
+    if n > 0u64 {
+        signet.wipe(mut v[0..n])
+    }
+}
+
+fn extension(id: u16, bytes: Vec<u8>) -> RawExtension {
+    RawExtension {
+        ext_type: id,
+        data: bytes.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+enum Phase {
+    Hello
+    Extensions
+    ServerAuth
+    ServerCertificate
+    ServerSignature
+    ServerFinished
+    ClientCertificate
+    ClientSignature
+    ClientFinished
+    Connected
+    Failed
+}
+
+struct HandshakeState {
+    phase: Phase = .Hello
+    partial: Vec<u8> = Vec.new()
+    suite: CipherSuite = .Aes128GcmSha256
+    transcript: Transcript
+    schedule: Option<KeySchedule> = .None
+    client_hs: Vec<u8> = Vec.new()
+    server_hs: Vec<u8> = Vec.new()
+    client_app: Vec<u8> = Vec.new()
+    server_app: Vec<u8> = Vec.new()
+    master: Vec<u8> = Vec.new()
+    leaf: Option<veil.pki.Cert> = .None
+    alpn: Option<str> = .None
+    resumed: bool = false
+    retry: Option<NamedGroup> = .None
+    ech_accepted: bool = false
+    ech_retry_configs: Option<Vec<u8>> = .None
+    peer_alps: Option<Vec<u8>> = .None
+    peer_ocsp: Option<veil.pki.OcspSummary> = .None
+    peer_scts: Vec<veil.pki.SctEntry> = Vec.new()
+}
+
+fn HandshakeState.new() -> HandshakeState {
+    HandshakeState {
+        transcript: Transcript.for_suite(.Aes128GcmSha256),
+    }
+}
+
+fn HandshakeState.level(s: HandshakeState) -> EncryptionLevel {
+    if s.phase == .Hello {
+        return .Initial
+    }
+    if s.phase == .Connected {
+        return .Application
+    }
+    .Handshake
+}
+
+fn HandshakeState.emit(
+    mut s: HandshakeState,
+    mut o: EngineStepOutput,
+    level: EncryptionLevel,
+    kind: u8,
+    body: [u8],
+) fails { Error } {
+    let bytes = frame_bytes(kind, body)?
+    s.transcript.update(bytes.view_of())
+    o.tx.push(EngineTxChunk { level, bytes })
+}
+
+fn HandshakeState.install(
+    mut s: HandshakeState,
+    mut o: EngineStepOutput,
+    shared: [u8],
+    psk: Option<[u8]>,
+    server: bool,
+) fails { Error } {
+    let ks = KeySchedule.new_early(s.suite, psk)?
+    let (c, t) = ks.advance_to_handshake(shared, s.transcript.current_hash().view_of())?
+    s.client_hs = c.secret.clone()
+    s.server_hs = t.secret.clone()
+    o.rx_secret = .Some((EncryptionLevel.Handshake, if server { c.clone() } else { t.clone() }))
+    o.tx_secret = .Some((EncryptionLevel.Handshake, if server { t.clone() } else { c.clone() }))
+    o.negotiated_suite = .Some(s.suite)
+    o.resumed_psk = s.resumed
+    o.ech_accepted = s.ech_accepted
+    s.schedule = .Some(move ks)
+}
+
+fn HandshakeState.application(mut s: HandshakeState) fails { Error } {
+    let schedule = move s.schedule
+    s.schedule = .None
+    let .Some(ks) = move schedule else {
+        fail Error.InvalidState
+    }
+    let (c, t) = ks.advance_to_master(s.transcript.current_hash().view_of())?
+    s.client_app = c.secret.clone()
+    s.server_app = t.secret.clone()
+    s.schedule = .Some(move ks)
+}
+
+fn HandshakeState.complete(mut s: HandshakeState, mut o: EngineStepOutput, server: bool) fails { Error } {
+    let .Some(ks) = s.schedule else {
+        fail Error.InvalidState
+    }
+    s.master = ks.derive_resumption_master_secret(s.transcript.current_hash().view_of())?
+    let c = TrafficSecret {
+        suite: s.suite,
+        secret: s.client_app.clone(),
+    }
+    let t = TrafficSecret {
+        suite: s.suite,
+        secret: s.server_app.clone(),
+    }
+    o.rx_secret = .Some((EncryptionLevel.Application, if server { c.clone() } else { t.clone() }))
+    o.tx_secret = .Some((EncryptionLevel.Application, if server { t.clone() } else { c.clone() }))
+    o.handshake_complete = true
+    o.negotiated_suite = .Some(s.suite)
+    o.negotiated_alpn = s.alpn.clone()
+    o.resumed_psk = s.resumed
+    o.ech_accepted = s.ech_accepted
+    o.ech_retry_configs = s.ech_retry_configs.clone()
+    o.peer_alps_settings = s.peer_alps.clone()
+    o.peer_ocsp = s.peer_ocsp
+    o.peer_scts = s.peer_scts.clone()
+    s.phase = .Connected
+    wipe_vec(mut s.client_app)
+    wipe_vec(mut s.server_app)
+    wipe_vec(mut s.client_hs)
+    wipe_vec(mut s.server_hs)
+    let schedule = move s.schedule
+    s.schedule = .None
+    if move schedule is .Some(key) {
+        key.wipe()
+    }
+}
+
+fn cv_payload(s: HandshakeState, server: bool) -> Vec<u8> {
+    let out = [32u8; 64].to_vec()
+    let label = if server {
+        "TLS 1.3, server CertificateVerify"
+    } else {
+        "TLS 1.3, client CertificateVerify"
+    }
+    for i in 0u64..label.len() {
+        out.push(label.byte(i))
+    }
+    out.push(0u8)
+    for b in s.transcript.current_hash() {
+        out.push(b)
+    }
+    out
+}
+
+fn send_auth(
+    mut s: HandshakeState,
+    mut o: EngineStepOutput,
+    chain: [Vec<u8>],
+    key: Option<veil.pki.SigningKey>,
+    schemes: [u16],
+    compression: Option<veil.pki.CertCompressionAlg>,
+    leaf_exts: [RawExtension],
+    server: bool,
+) fails { Error } {
+    let entries: Vec<CertificateEntry> = Vec.new()
+    for i in 0u64..chain.len() {
+        let exts = if i == 0u64 {
+            leaf_exts.to_vec()
+        } else {
+            Vec.new()
+        }
+        entries.push(CertificateEntry {
+            cert_der: chain[i].clone(),
+            extensions: move exts,
+        })
+    }
+    let raw = encode_certificate(CertificateMsg {
+        request_context: Vec.new(),
+        entries,
+    })?
+    if compression is .Some(alg) {
+        let bytes = try {
+            veil.pki.compress_certificate_body(alg, raw.view_of())?
+        } catch {
+            e => fail Error.Pki { kind: e },
+        }
+        let msg = encode_compressed_certificate(CompressedCertificateMsg {
+            alg_id: alg.id(),
+            uncompressed_len: raw.len().to_u32(),
+            compressed_bytes: bytes,
+        })?
+        s.emit(mut o, .Handshake, HS_COMPRESSED_CERTIFICATE, msg.view_of())?
+    } else {
+        s.emit(mut o, .Handshake, HS_CERTIFICATE, raw.view_of())?
+    }
+    if chain.len() == 0u64 && !server {
+        return
+    }
+    let .Some(k) = key else {
+        fail handshake_failure()
+    }
+    let scheme = veil.pki.tls_scheme(k)
+    if chain.len() == 0u64 || !has_word(schemes, scheme) {
+        fail handshake_failure()
+    }
+    let signature = try {
+        veil.pki.sign_tls(k, cv_payload(s, server).view_of())?
+    } catch {
+        e => fail Error.Pki { kind: e },
+    }
+    let cv_body = encode_certificate_verify(CertificateVerifyMsg { scheme, signature })?
+    s.emit(mut o, .Handshake, HS_CERTIFICATE_VERIFY, cv_body.view_of())?
+}
+
+fn check_signature(s: HandshakeState, body: [u8], schemes: [u16], server: bool) fails { Error } {
+    let cv = decode_certificate_verify(body)?
+    let .Some(scheme) = SignatureScheme.from_id(cv.scheme) else {
+        fail illegal()
+    }
+    if !scheme.is_tls13_signing_allowed() || !has_word(schemes, cv.scheme) {
+        fail illegal()
+    }
+    let .Some(leaf) = s.leaf else {
+        fail unexpected()
+    }
+    try {
+        leaf.verify_transcript_signature(cv.scheme, cv_payload(s, server).view_of(), cv.signature.view_of())?
+    } catch {
+        _ => fail Error.ProtocolAlert { alert: .DecryptError },
+    }
+}
+
+fn send_finished(mut s: HandshakeState, mut o: EngineStepOutput, server: bool) fails { Error } {
+    let key = if server {
+        s.server_hs.view_of()
+    } else {
+        s.client_hs.view_of()
+    }
+    let value = compute_finished_verify_data(
+        s.suite.hash_alg(),
+        key,
+        s.transcript.current_hash().view_of(),
+    )?
+    s.emit(mut o, .Handshake, HS_FINISHED, value.view_of())?
+}
+
+fn next_fragment(mut pending: Vec<u8>, bytes: [u8], mut at: u64) -> Option<Vec<u8>> {
+    while pending.len() < 4u64 && at < bytes.len() {
+        pending.push(bytes[at])
+        at += 1u64
+    }
+    if pending.len() < 4u64 {
+        return .None
+    }
+    let n = 4u64
+        + (pending[1].to_u64() << 16)
+        + (pending[2].to_u64() << 8)
+        + pending[3].to_u64()
+    while pending.len() < n && at < bytes.len() {
+        pending.push(bytes[at])
+        at += 1u64
+    }
+    if pending.len() != n {
+        return .None
+    }
+    let completed = move pending
+    pending = Vec.new()
+    .Some(move completed)
+}
+
+fn HandshakeState.wipe(mut s: HandshakeState) {
+    s.phase = .Failed
+    wipe_vec(mut s.master)
+    wipe_vec(mut s.client_app)
+    wipe_vec(mut s.server_app)
+    wipe_vec(mut s.client_hs)
+    wipe_vec(mut s.server_hs)
+    s.transcript.wipe()
+    let schedule = move s.schedule
+    s.schedule = .None
+    if move schedule is .Some(key) {
+        key.wipe()
+    }
+    s.partial = Vec.new()
+}

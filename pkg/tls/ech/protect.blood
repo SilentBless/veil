@@ -1,0 +1,557 @@
+namespace veil.tls
+
+priv const ECH_INFO_PREFIX: [u8; 8] = b"tls ech\x00"
+
+priv fn ech_hpke_info(raw_config: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64 + raw_config.len())
+    for b in ECH_INFO_PREFIX {
+        out.push(b)
+    }
+    for b in raw_config {
+        out.push(b)
+    }
+    out
+}
+
+/// Picks the first client-supported `EchConfig` and `signet.hpke.Suite` from a decoded `ECHConfigList`.
+pub fn select_ech_config(configs: [EchConfig]) -> Option<(EchConfig, signet.hpke.Suite)> {
+    for c in configs {
+        let .Some(kem) = signet.hpke.Kem.from_id(c.kem_id) else {
+            continue
+        }
+        for s in c.cipher_suites {
+            let .Some(suite) = signet.hpke.Suite.from_ids(kem.id(), s.kdf_id, s.aead_id) else {
+                continue
+            }
+            if suite.aead == .ExportOnly {
+                continue
+            }
+            if c.public_key.len() != kem.n_pk() {
+                continue
+            }
+            return .Some((c.clone(), suite))
+        }
+    }
+    .None
+}
+
+/// RFC 9849 §6.1.3 padding length for `EncodedClientHelloInner`.
+priv fn ech_inner_padding_len(encoded_len: u64, inner_sni: Option<str>, max_name_len: u8) -> u64 {
+    let max_n = max_name_len.to_u64()
+    let sni_pad = match inner_sni {
+        .Some(host) => {
+            let d = host.len()
+            if max_n > d { max_n - d } else { 0u64 }
+        },
+        .None => max_n + 9u64,
+    }
+    let l = encoded_len + sni_pad
+    if l == 0u64 {
+        return 32u64
+    }
+    let align_pad = 31u64 - ((l - 1u64) % 32u64)
+    sni_pad + align_pad
+}
+
+priv fn is_compressible_outer_ext(ext_type: u16) -> bool {
+    ext_type == EXT_KEY_SHARE
+        || ext_type == EXT_TRUST_ANCHORS
+        || ext_type == EXT_ALPN
+        || ext_type == EXT_ALPS
+        || ext_type == EXT_ALPS_OLD
+        || ext_type == EXT_SUPPORTED_GROUPS
+        || ext_type == EXT_SIGNATURE_ALGORITHMS
+        || ext_type == EXT_SIGNATURE_ALGORITHMS_CERT
+        || ext_type == EXT_DELEGATED_CREDENTIALS
+        || ext_type == EXT_PSK_KEY_EXCHANGE_MODES
+        || ext_type == EXT_SUPPORTED_VERSIONS
+        || ext_type == EXT_COMPRESS_CERTIFICATE
+        || ext_type == EXT_QUIC_TRANSPORT_PARAMS
+        || ext_type == EXT_STATUS_REQUEST
+        || ext_type == EXT_SCT
+}
+
+/// Encodes `ClientHelloInner` into padded RFC 9849 `EncodedClientHelloInner`, compressing the highest-savings
+/// contiguous run of shared outer extensions via `ech_outer_extensions` (`0xfd00`) so expansion preserves exact extension order.
+pub fn encode_padded_ech_inner(
+    inner_ch: ClientHelloMsg,
+    outer_exts: [RawExtension],
+    inner_sni: Option<str>,
+    max_name_len: u8,
+) -> Vec<u8> fails { Error } {
+    let best_start = 0u64
+    let best_end = 0u64
+    let best_saved = 0u64
+    let n_inner = inner_ch.extensions.len()
+
+    for start in 0u64..n_inner {
+        let outer_cursor = 0u64
+        let saved_bytes = 0u64
+        let end = start
+        while end < n_inner && (end - start) < 127u64 {
+            let ie = inner_ch.extensions[end]
+            if !is_compressible_outer_ext(ie.ext_type) {
+                break
+            }
+            let matched = false
+            let scan = outer_cursor
+            while scan < outer_exts.len() {
+                if outer_exts[scan].ext_type == ie.ext_type
+                    && outer_exts[scan].data.view_of().eq(ie.data.view_of()) {
+                    outer_cursor = scan + 1u64
+                    matched = true
+                    break
+                }
+                scan += 1u64
+            }
+            if !matched {
+                break
+            }
+            saved_bytes += 2u64 + ie.data.len()
+            end += 1u64
+        }
+        if end > start && saved_bytes > 5u64 && saved_bytes > best_saved {
+            best_saved = saved_bytes
+            best_start = start
+            best_end = end
+        }
+    }
+
+    let compressed_exts: Vec<RawExtension> = Vec.new()
+    if best_end > best_start {
+        for i in 0u64..best_start {
+            compressed_exts.push(inner_ch.extensions[i].clone())
+        }
+        let run_ids: Vec<u16> = Vec.with_capacity(best_end - best_start)
+        for i in best_start..best_end {
+            run_ids.push(inner_ch.extensions[i].ext_type)
+        }
+        compressed_exts.push(RawExtension {
+            ext_type: EXT_ECH_OUTER_EXTENSIONS,
+            data: encode_outer_extensions(run_ids.view_of())?,
+        })
+        for i in best_end..n_inner {
+            compressed_exts.push(inner_ch.extensions[i].clone())
+        }
+    } else {
+        for i in 0u64..n_inner {
+            compressed_exts.push(inner_ch.extensions[i].clone())
+        }
+    }
+
+    let wire_ch = ClientHelloMsg {
+        legacy_version: inner_ch.legacy_version,
+        random: inner_ch.random,
+        legacy_session_id: Vec.new(),
+        cipher_suites: inner_ch.cipher_suites.clone(),
+        legacy_compression_methods: inner_ch.legacy_compression_methods.clone(),
+        extensions: move compressed_exts,
+    }
+    let out = encode_client_hello(wire_ch)?
+    let pad = ech_inner_padding_len(out.len(), inner_sni, max_name_len)
+    for _ in 0u64..pad {
+        out.push(0u8)
+    }
+    out
+}
+
+/// Reconstructs the full `ClientHelloInner` from decrypted `EncodedClientHelloInner` and `ClientHelloOuter` (RFC 9849 §5.1).
+pub fn decode_padded_ech_inner(
+    decrypted: [u8],
+    outer_ch: ClientHelloMsg,
+) -> ClientHelloMsg fails { Error } {
+    let (parsed, padding_tail) = decode_client_hello_with_tail(decrypted)?
+    if parsed.legacy_session_id.len() != 0u64 {
+        fail illegal()
+    }
+    for b in padding_tail {
+        if b != 0u8 {
+            fail illegal()
+        }
+    }
+
+    let expanded_exts: Vec<RawExtension> = Vec.new()
+    let seen_types: Set<u16> = Set.new()
+    let saw_inner_marker = false
+    let saw_outer_ref = false
+
+    for ext in parsed.extensions {
+        if ext.ext_type == EXT_ECH_OUTER_EXTENSIONS {
+            if saw_outer_ref {
+                fail illegal()
+            }
+            saw_outer_ref = true
+            let ref_ids = decode_outer_extensions(ext.data.view_of())?
+            let outer_pos = 0u64
+            for wanted in ref_ids {
+                let found = false
+                while outer_pos < outer_ch.extensions.len() {
+                    let oe = outer_ch.extensions[outer_pos]
+                    outer_pos += 1u64
+                    if oe.ext_type == wanted {
+                        if !seen_types.insert(oe.ext_type) {
+                            fail illegal()
+                        }
+                        expanded_exts.push(oe.clone())
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    fail illegal()
+                }
+            }
+        } else {
+            if ext.ext_type == EXT_ECH {
+                if !is_ech_inner_marker(ext.data.view_of()) {
+                    fail illegal()
+                }
+                saw_inner_marker = true
+            }
+            if !seen_types.insert(ext.ext_type) {
+                fail illegal()
+            }
+            expanded_exts.push(ext.clone())
+        }
+    }
+    if !saw_inner_marker {
+        fail illegal()
+    }
+    check_psk_order(expanded_exts.view_of())?
+    let has_v13 = match ext_data(expanded_exts.view_of(), EXT_SUPPORTED_VERSIONS) {
+        .Some(vraw) => {
+            let vers = decode_supported_versions_client(vraw)?
+            let only_13 = false
+            for v in vers {
+                if !is_grease_u16(v) && v < 0x0304u16 {
+                    fail illegal()
+                }
+                if v == 0x0304u16 {
+                    only_13 = true
+                }
+            }
+            only_13
+        },
+        .None => false,
+    }
+    if !has_v13 {
+        fail illegal()
+    }
+
+    ClientHelloMsg {
+        legacy_version: parsed.legacy_version,
+        random: parsed.random,
+        legacy_session_id: outer_ch.legacy_session_id.clone(),
+        cipher_suites: parsed.cipher_suites,
+        legacy_compression_methods: parsed.legacy_compression_methods,
+        extensions: move expanded_exts,
+    }
+}
+
+/// Builds RFC 9849 §5.2 `ClientHelloOuterAAD`: serialized `ClientHelloOuter` body with `ech.payload` zeroed.
+pub fn build_ech_outer_aad(
+    outer_template: ClientHelloMsg,
+    kdf_id: u16,
+    aead_id: u16,
+    config_id: u8,
+    enc: [u8],
+    payload_len: u64,
+) -> Vec<u8> fails { Error } {
+    let zero_payload = Vec.filled(payload_len, 0u8)
+    let aad_ech = encode_outer_ech(OuterEch {
+        kdf_id,
+        aead_id,
+        config_id,
+        enc: enc.to_vec(),
+        payload: move zero_payload,
+    })?
+    let clone_ch = outer_template.clone()
+    let found = for i in 0u64..clone_ch.extensions.len() {
+        if clone_ch.extensions[i].ext_type == EXT_ECH {
+            clone_ch.extensions[i].data = move aad_ech
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail illegal()
+    }
+    encode_client_hello(clone_ch)?
+}
+
+/// Seals `ClientHelloInner` into `ClientHelloOuter` using an active or freshly initialized HPKE `SenderContext` (RFC 9849 §6.1).
+pub fn seal_ech_outer_client_hello(
+    ech_cfg: EchConfig,
+    suite: signet.hpke.Suite,
+    move hpke_sender: Option<signet.hpke.SenderContext>,
+    ech_ikm: [u8; 32],
+    inner_ch: ClientHelloMsg,
+    inner_sni: Option<str>,
+    mut outer_ch: ClientHelloMsg,
+    is_hrr_second_ch: bool,
+) -> signet.hpke.SenderContext fails { Error } {
+    let padded_inner = encode_padded_ech_inner(
+        inner_ch,
+        outer_ch.extensions.view_of(),
+        inner_sni,
+        ech_cfg.maximum_name_length,
+    )?
+    let ct_len = padded_inner.len() + suite.aead.n_t()
+
+    let enc_bytes: Vec<u8> = Vec.new()
+    let ctx = if is_hrr_second_ch {
+        let prev = move hpke_sender
+        hpke_sender = .None
+        let .Some(existing) = move prev else {
+            let n_p = padded_inner.len()
+            signet.wipe(mut padded_inner[0..n_p])
+            fail Error.InvalidState
+        }
+        existing
+    } else {
+        let prev = move hpke_sender
+        hpke_sender = .None
+        if move prev is .Some(old) {
+            old.wipe()
+        }
+        let info = ech_hpke_info(ech_cfg.raw_config.view_of())
+        let enc_buf = [0u8; 128]
+        let (fresh, n_enc) = try {
+            signet.hpke.setup_base_sender(
+                suite,
+                ech_cfg.public_key.view_of(),
+                info.view_of(),
+                ech_ikm,
+                mut enc_buf[0..suite.kem.n_enc()],
+            )?
+        } catch {
+            _ => {
+                let n_p = padded_inner.len()
+                signet.wipe(mut padded_inner[0..n_p])
+                fail Error.CryptoFailure
+            },
+        }
+        enc_bytes = enc_buf[0..n_enc].to_vec()
+        fresh
+    }
+
+    let aad = build_ech_outer_aad(
+        outer_ch,
+        suite.kdf.id(),
+        suite.aead.id(),
+        ech_cfg.config_id,
+        enc_bytes.view_of(),
+        ct_len,
+    )?
+    let payload = Vec.filled(ct_len, 0u8)
+    let sealed_res = try ctx.seal(aad.view_of(), padded_inner.view_of(), mut payload[0..ct_len])
+    let n_p = padded_inner.len()
+    signet.wipe(mut padded_inner[0..n_p])
+    if sealed_res is .Err(_) {
+        ctx.wipe()
+        fail Error.CryptoFailure
+    }
+
+    let real_ech = encode_outer_ech(OuterEch {
+        kdf_id: suite.kdf.id(),
+        aead_id: suite.aead.id(),
+        config_id: ech_cfg.config_id,
+        enc: move enc_bytes,
+        payload: move payload,
+    })?
+    for i in 0u64..outer_ch.extensions.len() {
+        if outer_ch.extensions[i].ext_type == EXT_ECH {
+            outer_ch.extensions[i].data = move real_ech
+            break
+        }
+    }
+    ctx
+}
+
+/// Server-side attempt to decrypt an outer `ClientHello` carrying `EXT_ECH` (`0xfe0d`) against configured `EchServerKey`s.
+pub fn try_open_ech_client_hello(
+    outer_ch: ClientHelloMsg,
+    server_keys: [EchServerKey],
+    move existing_recipient: Option<signet.hpke.RecipientContext>,
+    is_hrr_second_ch: bool,
+) -> Option<(ClientHelloMsg, signet.hpke.RecipientContext)> fails { Error } {
+    let .Some(ech_raw) = ext_data(outer_ch.extensions.view_of(), EXT_ECH) else {
+        return .None
+    }
+    if is_ech_inner_marker(ech_raw) {
+        fail illegal()
+    }
+    let offer = decode_outer_ech(ech_raw)?
+    if is_hrr_second_ch {
+        if offer.enc.len() != 0u64 {
+            fail illegal()
+        }
+        let prev = move existing_recipient
+        existing_recipient = .None
+        let .Some(ctx) = move prev else {
+            fail illegal()
+        }
+        let suite = ctx.suite()
+        if offer.kdf_id != suite.kdf.id()
+            || offer.aead_id != suite.aead.id()
+            || offer.payload.len() <= suite.aead.n_t() {
+            ctx.wipe()
+            fail Error.ProtocolAlert { alert: .DecryptError }
+        }
+        let aad = build_ech_outer_aad(
+            outer_ch,
+            offer.kdf_id,
+            offer.aead_id,
+            offer.config_id,
+            [],
+            offer.payload.len(),
+        )?
+        let pt_len = offer.payload.len() - suite.aead.n_t()
+        let pt = Vec.filled(pt_len, 0u8)
+        let open_res = try ctx.open(aad.view_of(), offer.payload.view_of(), mut pt[0..pt_len])
+        if open_res is .Err(_) {
+            ctx.wipe()
+            fail Error.ProtocolAlert { alert: .DecryptError }
+        }
+        let inner = try {
+            decode_padded_ech_inner(pt.view_of(), outer_ch)?
+        } catch {
+            e => {
+                signet.wipe(mut pt[0..pt_len])
+                ctx.wipe()
+                fail e
+            },
+        }
+        signet.wipe(mut pt[0..pt_len])
+        return .Some((move inner, move ctx))
+    }
+
+    for k in server_keys {
+        if k.config.config_id != offer.config_id {
+            continue
+        }
+        let .Some(kem) = signet.hpke.Kem.from_id(k.config.kem_id) else {
+            continue
+        }
+        if offer.enc.len() != kem.n_enc() {
+            continue
+        }
+        let suite_supported = for cs in k.config.cipher_suites {
+            if cs.kdf_id == offer.kdf_id && cs.aead_id == offer.aead_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !suite_supported {
+            continue
+        }
+        let .Some(suite) = signet.hpke.Suite.from_ids(kem.id(), offer.kdf_id, offer.aead_id) else {
+            continue
+        }
+        if offer.payload.len() <= suite.aead.n_t() {
+            continue
+        }
+        let info = ech_hpke_info(k.config.raw_config.view_of())
+        let .Ok(ctx) = (try signet.hpke.setup_base_recipient(
+            suite,
+            offer.enc.view_of(),
+            k.private_key.view_of(),
+            info.view_of(),
+        )) else {
+            continue
+        }
+        let aad = build_ech_outer_aad(
+            outer_ch,
+            offer.kdf_id,
+            offer.aead_id,
+            offer.config_id,
+            offer.enc.view_of(),
+            offer.payload.len(),
+        )?
+        let pt_len = offer.payload.len() - suite.aead.n_t()
+        let pt = Vec.filled(pt_len, 0u8)
+        let .Ok(_) = (try ctx.open(aad.view_of(), offer.payload.view_of(), mut pt[0..pt_len])) else {
+            ctx.wipe()
+            continue
+        }
+        let inner = try {
+            decode_padded_ech_inner(pt.view_of(), outer_ch)?
+        } catch {
+            e => {
+                signet.wipe(mut pt[0..pt_len])
+                ctx.wipe()
+                fail e
+            },
+        }
+        signet.wipe(mut pt[0..pt_len])
+        return .Some((move inner, move ctx))
+    }
+    .None
+}
+
+/// RFC 9849 §7.2 8-byte ECH acceptance confirmation for `ServerHello.random[24..32]`
+/// (`is_hrr = false`, label `"ech accept confirmation"`) or `HelloRetryRequest` `ech` extension
+/// (`is_hrr = true`, label `"hrr ech accept confirmation"`).
+pub fn compute_ech_accept_confirmation(
+    suite: CipherSuite,
+    inner_client_random: [u8; 32],
+    inner_transcript_before_sh: Transcript,
+    sh_wire_with_zeroed_conf: [u8],
+    is_hrr: bool,
+) -> [u8; 8] fails { Error } {
+    let alg = suite.hash_alg()
+    let hlen = suite.hash_len()
+    let zero_salt = Vec.filled(hlen, 0u8)
+    let prk = hkdf_extract_suite(alg, zero_salt.view_of(), inner_client_random)?
+    let tr = inner_transcript_before_sh.clone()
+    tr.update(sh_wire_with_zeroed_conf)
+    let thash = tr.current_hash()
+    tr.wipe()
+
+    let label: [u8] = if is_hrr {
+        b"hrr ech accept confirmation"
+    } else {
+        b"ech accept confirmation"
+    }
+    let out = [0u8; 8]
+    let res = try hkdf_expand_label(alg, prk.view_of(), label, thash.view_of(), mut out)
+    wipe_vec(mut prk)
+    match res {
+        .Ok(_) => out,
+        .Err(e) => fail e,
+    }
+}
+
+/// Produces a copy of a serialized `ServerHello` handshake message (`4B header + body`) with `random[24..32]` zeroed (`wire[30..38]`).
+pub fn zero_server_hello_ech_conf(sh_handshake_wire: [u8]) -> Vec<u8> fails { Error } {
+    if sh_handshake_wire.len() < 38u64 || sh_handshake_wire[0] != HS_SERVER_HELLO {
+        fail malformed()
+    }
+    let copy = sh_handshake_wire.to_vec()
+    for i in 30u64..38u64 {
+        copy[i] = 0u8
+    }
+    copy
+}
+
+/// Produces a copy of a serialized `HelloRetryRequest` handshake message with its 8-byte `EXT_ECH` confirmation zeroed.
+pub fn zero_hrr_ech_conf(hrr_sh: ServerHelloMsg) -> Vec<u8> fails { Error } {
+    let copy = hrr_sh.clone()
+    let found = for i in 0u64..copy.extensions.len() {
+        if copy.extensions[i].ext_type == EXT_ECH {
+            if copy.extensions[i].data.len() != 8u64 {
+                fail illegal()
+            }
+            copy.extensions[i].data = [0u8; 8].to_vec()
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail illegal()
+    }
+    frame_bytes(HS_SERVER_HELLO, encode_server_hello(copy)?)?
+}

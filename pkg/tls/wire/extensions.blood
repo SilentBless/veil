@@ -1,0 +1,831 @@
+namespace veil.tls
+
+pub const EXT_SERVER_NAME: u16 = 0u16
+pub const EXT_STATUS_REQUEST: u16 = 5u16
+pub const EXT_SUPPORTED_GROUPS: u16 = 10u16
+pub const EXT_EC_POINT_FORMATS: u16 = 11u16
+pub const EXT_SIGNATURE_ALGORITHMS: u16 = 13u16
+pub const EXT_ALPN: u16 = 16u16
+pub const EXT_SCT: u16 = 18u16
+pub const EXT_PADDING: u16 = 21u16
+pub const EXT_EXTENDED_MASTER_SECRET: u16 = 23u16
+pub const EXT_COMPRESS_CERTIFICATE: u16 = 27u16
+pub const EXT_RECORD_SIZE_LIMIT: u16 = 28u16
+pub const EXT_DELEGATED_CREDENTIALS: u16 = 34u16
+pub const EXT_SESSION_TICKET: u16 = 35u16
+pub const EXT_PRE_SHARED_KEY: u16 = 41u16
+pub const EXT_EARLY_DATA: u16 = 42u16
+pub const EXT_SUPPORTED_VERSIONS: u16 = 43u16
+pub const EXT_COOKIE: u16 = 44u16
+pub const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45u16
+pub const EXT_CERTIFICATE_AUTHORITIES: u16 = 47u16
+pub const EXT_POST_HANDSHAKE_AUTH: u16 = 49u16
+pub const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50u16
+pub const EXT_KEY_SHARE: u16 = 51u16
+pub const EXT_QUIC_TRANSPORT_PARAMS: u16 = 57u16
+pub const EXT_ALPS_OLD: u16 = 0x4469u16
+pub const EXT_ALPS: u16 = 0x44cdu16
+/// IETF TLS `trust_anchors` extension (`0xca34`, draft-ietf-tls-trust-expressions).
+pub const EXT_TRUST_ANCHORS: u16 = 0xca34u16
+/// RFC 9849 §5.1 `ech_outer_extensions` (`0xfd00`).
+pub const EXT_ECH_OUTER_EXTENSIONS: u16 = 0xfd00u16
+/// RFC 9849 §5 `encrypted_client_hello` (`0xfe0d`).
+pub const EXT_ECH: u16 = 0xfe0du16
+pub const EXT_RENEGOTIATION_INFO: u16 = 0xff01u16
+
+/// RFC 8449 §4 minimum `record_size_limit` value (64 octets).
+pub const MIN_RECORD_SIZE_LIMIT: u16 = 64u16
+pub const MAX_EXTENSION_DATA_LEN: u64 = 65535u64
+pub const CERT_STATUS_TYPE_OCSP: u8 = 1u8
+pub const ECH_CLIENT_HELLO_OUTER: u8 = 0u8
+pub const ECH_CLIENT_HELLO_INNER: u8 = 1u8
+
+@derive(octet.Embedded)
+@octet.be
+pub service ExtensionWire {
+    fn ext_type() -> u16
+    @octet.length_of(data, limit: 65535) fn data_len() -> u16
+    fn data() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service ExtensionBlockWire {
+    @octet.length_of(entries, limit: 65535) fn block_len() -> u16
+    fn entries() -> [ExtensionWire.View]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Words2Wire {
+    @octet.length_of(words, min: 2, limit: 65534) fn byte_len() -> u16
+    fn words() -> [u16]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Words1Wire {
+    @octet.length_of(words, min: 2, limit: 254) fn byte_len() -> u8
+    fn words() -> [u16]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service WordWire {
+    fn value() -> u16
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Opaque2NonEmptyWire {
+    @octet.length_of(data, min: 1, limit: 65535) fn byte_len() -> u16
+    fn data() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Opaque1NonEmptyWire {
+    @octet.length_of(data, min: 1, limit: 255) fn byte_len() -> u8
+    fn data() -> [u8]
+}
+
+@derive(octet.Embedded)
+@octet.be
+priv service ServerNameEntryWire {
+    fn name_type() -> u8
+    @octet.length_of(host, min: 1, limit: 65535) fn host_len() -> u16
+    fn host() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service ServerNameListWire {
+    @octet.length_of(entries, min: 1, limit: 65535) fn list_len() -> u16
+    fn entries() -> [ServerNameEntryWire.View]
+}
+
+@derive(octet.Embedded)
+@octet.be
+priv service ProtocolNameWire {
+    @octet.length_of(protocol, min: 1, limit: 255) fn proto_len() -> u8
+    fn protocol() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service AlpnListWire {
+    @octet.length_of(protocols, min: 2, limit: 65535) fn list_len() -> u16
+    fn protocols() -> [ProtocolNameWire.View]
+}
+
+@derive(octet.Embedded)
+@octet.be
+pub service KeyShareWire {
+    fn group() -> u16
+    @octet.length_of(key_exchange, min: 1, limit: 65535) fn kx_len() -> u16
+    fn key_exchange() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service ClientKeyShareListWire {
+    @octet.length_of(shares, limit: 65535) fn shares_len() -> u16
+    fn shares() -> [KeyShareWire.View]
+}
+
+@derive(octet.Embedded)
+@octet.be
+priv service PskIdentityWire {
+    @octet.length_of(identity, min: 1, limit: 65535) fn id_len() -> u16
+    fn identity() -> [u8]
+    fn obfuscated_ticket_age() -> u32
+}
+
+@derive(octet.Embedded)
+@octet.be
+priv service PskBinderWire {
+    @octet.length_of(tag, min: 32, limit: 255) fn tag_len() -> u8
+    fn tag() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service OfferedPsksWire {
+    @octet.length_of(identities, min: 7, limit: 65535) fn ids_len() -> u16
+    fn identities() -> [PskIdentityWire.View]
+    @octet.length_of(binders, min: 33, limit: 65535) fn binders_len() -> u16
+    fn binders() -> [PskBinderWire.View]
+}
+
+@derive(octet.Embedded)
+@octet.be
+priv service ResponderIdWire {
+    @octet.length_of(id, min: 1, limit: 65535) fn id_len() -> u16
+    fn id() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service StatusRequestOfferWire {
+    fn status_type() -> u8
+    @octet.length_of(responders, limit: 65535) fn resp_len() -> u16
+    fn responders() -> [ResponderIdWire.View]
+    @octet.length_of(request_extensions, limit: 65535) fn ext_len() -> u16
+    fn request_extensions() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service OcspCertStatusWire {
+    fn status_type() -> u8
+    @octet.length_of(ocsp_der, min: 1, limit: 16777215) fn resp_len() -> octet.U24
+    fn ocsp_der() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service OuterEchWire {
+    fn ech_type() -> u8
+    fn kdf_id() -> u16
+    fn aead_id() -> u16
+    fn config_id() -> u8
+    @octet.length_of(enc, limit: 65535) fn enc_len() -> u16
+    fn enc() -> [u8]
+    @octet.length_of(payload, min: 1, limit: 65535) fn payload_len() -> u16
+    fn payload() -> [u8]
+}
+
+pub struct KeyShareEntry {
+    pub group: u16
+    pub key_exchange: Vec<u8>
+}
+
+pub struct PskIdentity {
+    pub identity: Vec<u8>
+    pub obfuscated_ticket_age: u32
+}
+
+pub struct OfferedPsks {
+    pub identities: Vec<PskIdentity>
+    pub binders: Vec<Vec<u8>>
+    pub binders_wire_len: u64
+}
+
+pub struct RawExtension {
+    pub ext_type: u16
+    pub data: Vec<u8>
+}
+
+fn malformed() -> Error {
+    Error.ProtocolAlert { alert: .DecodeError }
+}
+
+fn illegal() -> Error {
+    Error.ProtocolAlert { alert: .IllegalParameter }
+}
+
+fn raw_extension_fields(exts: [RawExtension]) -> Vec<ExtensionWire.Fields> fails { Error } {
+    let seen: Set<u16> = Set.new()
+    let out = Vec.with_capacity<ExtensionWire.Fields>(exts.len())
+    for i in 0u64..exts.len() {
+        if !seen.insert(exts[i].ext_type) {
+            fail illegal()
+        }
+        out.push(ExtensionWire.Fields {
+            ext_type: exts[i].ext_type,
+            data: exts[i].data.view_of(),
+        })
+    }
+    out
+}
+
+fn collect_extensions(seq: octet.Seq<ExtensionWire.View>) -> Vec<RawExtension> fails { Error } {
+    let seen: Set<u16> = Set.new()
+    let out: Vec<RawExtension> = Vec.with_capacity(seq.len())
+    let it = seq.iter()
+    while !it.is_empty() {
+        let item = try { ExtensionWire.next(mut it)? } catch { _ => fail malformed() }
+        let ext_type = item.ext_type()
+        if !seen.insert(ext_type) {
+            fail illegal()
+        }
+        out.push(RawExtension {
+            ext_type,
+            data: item.data().to_vec(),
+        })
+    }
+    out
+}
+
+priv fn encode_words2(v: [u16]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        Words2Wire.append(mut out, words: v)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+priv fn decode_words2(b: [u8]) -> Vec<u16> fails { Error } {
+    let view = try { Words2Wire.view(b)? } catch { _ => fail malformed() }
+    view.words().to_vec()
+}
+
+priv fn encode_words1(v: [u16]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        Words1Wire.append(mut out, words: v)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+priv fn decode_words1(b: [u8]) -> Vec<u16> fails { Error } {
+    let view = try { Words1Wire.view(b)? } catch { _ => fail malformed() }
+    view.words().to_vec()
+}
+
+priv fn encode_word(v: u16) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        WordWire.append(mut out, value: v)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+priv fn decode_word(b: [u8]) -> u16 fails { Error } {
+    let view = try { WordWire.view(b)? } catch { _ => fail malformed() }
+    view.value()
+}
+
+pub fn encode_supported_groups(v: [u16]) -> Vec<u8> fails { Error } {
+    encode_words2(v)?
+}
+
+pub fn decode_supported_groups(b: [u8]) -> Vec<u16> fails { Error } {
+    decode_words2(b)?
+}
+
+pub fn encode_signature_algorithms(v: [u16]) -> Vec<u8> fails { Error } {
+    encode_words2(v)?
+}
+
+pub fn decode_signature_algorithms(b: [u8]) -> Vec<u16> fails { Error } {
+    decode_words2(b)?
+}
+
+pub fn encode_signature_algorithms_cert(v: [u16]) -> Vec<u8> fails { Error } {
+    encode_words2(v)?
+}
+
+pub fn decode_signature_algorithms_cert(b: [u8]) -> Vec<u16> fails { Error } {
+    decode_words2(b)?
+}
+
+pub fn encode_delegated_credentials(v: [u16]) -> Vec<u8> fails { Error } {
+    encode_words2(v)?
+}
+
+pub fn decode_delegated_credentials(b: [u8]) -> Vec<u16> fails { Error } {
+    decode_words2(b)?
+}
+
+pub fn encode_supported_versions_client(v: [u16]) -> Vec<u8> fails { Error } {
+    encode_words1(v)?
+}
+
+pub fn decode_supported_versions_client(b: [u8]) -> Vec<u16> fails { Error } {
+    decode_words1(b)?
+}
+
+pub fn encode_compress_certificate(v: [u16]) -> Vec<u8> fails { Error } {
+    encode_words1(v)?
+}
+
+pub fn decode_compress_certificate(b: [u8]) -> Vec<u16> fails { Error } {
+    decode_words1(b)?
+}
+
+/// RFC 9849 §5.1 `OuterExtensions` (`ExtensionType OuterExtensions<2..254>`).
+pub fn encode_outer_extensions(ext_types: [u16]) -> Vec<u8> fails { Error } {
+    if ext_types.len() == 0u64 || ext_types.len() > 127u64 {
+        fail illegal()
+    }
+    encode_words1(ext_types)?
+}
+
+pub fn decode_outer_extensions(b: [u8]) -> Vec<u16> fails { Error } {
+    let ids = decode_words1(b)?
+    let seen: Set<u16> = Set.new()
+    for id in ids {
+        if id == EXT_ECH || id == EXT_ECH_OUTER_EXTENSIONS || id == EXT_PRE_SHARED_KEY {
+            fail illegal()
+        }
+        if !seen.insert(id) {
+            fail illegal()
+        }
+    }
+    ids
+}
+
+pub fn encode_supported_version_server(v: u16) -> Vec<u8> fails { Error } {
+    encode_word(v)?
+}
+
+pub fn decode_supported_version_server(b: [u8]) -> u16 fails { Error } {
+    decode_word(b)?
+}
+
+pub fn encode_selected_identity(v: u16) -> Vec<u8> fails { Error } {
+    encode_word(v)?
+}
+
+pub fn decode_selected_identity(b: [u8]) -> u16 fails { Error } {
+    decode_word(b)?
+}
+
+pub fn encode_key_share_hrr(v: u16) -> Vec<u8> fails { Error } {
+    encode_word(v)?
+}
+
+pub fn decode_key_share_hrr(b: [u8]) -> u16 fails { Error } {
+    decode_word(b)?
+}
+
+pub fn encode_record_size_limit(v: u16) -> Vec<u8> fails { Error } {
+    if v < MIN_RECORD_SIZE_LIMIT {
+        fail illegal()
+    }
+    encode_word(v)?
+}
+
+pub fn decode_record_size_limit(b: [u8]) -> u16 fails { Error } {
+    let v = decode_word(b)?
+    if v < MIN_RECORD_SIZE_LIMIT {
+        fail illegal()
+    }
+    v
+}
+
+pub fn encode_cookie(v: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        Opaque2NonEmptyWire.append(mut out, data: v)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_cookie(b: [u8]) -> Vec<u8> fails { Error } {
+    let view = try { Opaque2NonEmptyWire.view(b)? } catch { _ => fail malformed() }
+    view.data().to_vec()
+}
+
+pub fn encode_psk_key_exchange_modes(v: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        Opaque1NonEmptyWire.append(mut out, data: v)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_psk_key_exchange_modes(b: [u8]) -> Vec<u8> fails { Error } {
+    let view = try { Opaque1NonEmptyWire.view(b)? } catch { _ => fail malformed() }
+    view.data().to_vec()
+}
+
+pub fn encode_ec_point_formats(v: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        Opaque1NonEmptyWire.append(mut out, data: v)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_ec_point_formats(b: [u8]) -> Vec<u8> fails { Error } {
+    let view = try { Opaque1NonEmptyWire.view(b)? } catch { _ => fail malformed() }
+    view.data().to_vec()
+}
+
+pub fn encode_server_name(v: str) -> Vec<u8> fails { Error } {
+    let host_bytes = std.bytes.of_str(v)
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        ServerNameListWire.append(
+            mut out,
+            entries: [ServerNameEntryWire.Fields { name_type: 0u8, host: host_bytes.view_of() }],
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_server_name(b: [u8]) -> str fails { Error } {
+    let view = try { ServerNameListWire.view(b)? } catch { _ => fail malformed() }
+    if view.entries().len() != 1u64 {
+        fail malformed()
+    }
+    let entry = try { ServerNameEntryWire.at(view.entries(), 0u64)? } catch { _ => fail malformed() }
+    if entry.name_type() != 0u8 {
+        fail illegal()
+    }
+    try { std.bytes.to_str(entry.host())?.clone() } catch { _ => fail malformed() }
+}
+
+pub fn encode_alpn(v: [str]) -> Vec<u8> fails { Error } {
+    if v.len() == 0u64 {
+        fail malformed()
+    }
+    let owned_bytes: Vec<Vec<u8>> = Vec.with_capacity(v.len())
+    for p in v {
+        owned_bytes.push(std.bytes.of_str(p))
+    }
+    let items = Vec.with_capacity<ProtocolNameWire.Fields>(owned_bytes.len())
+    for i in 0u64..owned_bytes.len() {
+        items.push(ProtocolNameWire.Fields { protocol: owned_bytes[i].view_of() })
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        AlpnListWire.append(mut out, protocols: items.view_of())?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_alpn(b: [u8]) -> Vec<str> fails { Error } {
+    let view = try { AlpnListWire.view(b)? } catch { _ => fail malformed() }
+    let out: Vec<str> = Vec.with_capacity(view.protocols().len())
+    let it = view.protocols().iter()
+    while !it.is_empty() {
+        let item = try { ProtocolNameWire.next(mut it)? } catch { _ => fail malformed() }
+        let label = try {
+            std.bytes.to_str(item.protocol())?.clone()
+        } catch {
+            _ => fail malformed(),
+        }
+        out.push(move label)
+    }
+    out
+}
+
+fn wire_alpn(b: [u8]) -> (Vec<str>, bool) fails { Error } {
+    let view = try { AlpnListWire.view(b)? } catch { _ => fail malformed() }
+    let text: Vec<str> = Vec.new()
+    let opaque = false
+    let it = view.protocols().iter()
+    while !it.is_empty() {
+        let item = try { ProtocolNameWire.next(mut it)? } catch { _ => fail malformed() }
+        let label = try {
+            std.bytes.to_str(item.protocol())?.clone()
+        } catch {
+            std.Malformed { at: _ } => {
+                opaque = true
+                continue
+            },
+        }
+        text.push(move label)
+    }
+    (text, opaque)
+}
+
+pub fn encode_alps(v: [str]) -> Vec<u8> fails { Error } {
+    encode_alpn(v)?
+}
+
+pub fn decode_alps(b: [u8]) -> Vec<str> fails { Error } {
+    decode_alpn(b)?
+}
+
+pub fn encode_alps_settings(settings_payload: [u8]) -> Vec<u8> {
+    settings_payload.to_vec()
+}
+
+pub fn decode_alps_settings(b: [u8]) -> [u8] from { b } {
+    b
+}
+
+pub fn encode_key_share_server(v: KeyShareEntry) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        KeyShareWire.append(mut out, group: v.group, key_exchange: v.key_exchange.view_of())?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_key_share_server(b: [u8]) -> KeyShareEntry fails { Error } {
+    let view = try { KeyShareWire.view(b)? } catch { _ => fail malformed() }
+    KeyShareEntry {
+        group: view.group(),
+        key_exchange: view.key_exchange().to_vec(),
+    }
+}
+
+pub fn encode_key_share_client(v: [KeyShareEntry]) -> Vec<u8> fails { Error } {
+    let items = Vec.with_capacity<KeyShareWire.Fields>(v.len())
+    for i in 0u64..v.len() {
+        items.push(KeyShareWire.Fields {
+            group: v[i].group,
+            key_exchange: v[i].key_exchange.view_of(),
+        })
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        ClientKeyShareListWire.append(mut out, shares: items.view_of())?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_key_share_client(b: [u8]) -> Vec<KeyShareEntry> fails { Error } {
+    let view = try { ClientKeyShareListWire.view(b)? } catch { _ => fail malformed() }
+    let out: Vec<KeyShareEntry> = Vec.with_capacity(view.shares().len())
+    let it = view.shares().iter()
+    while !it.is_empty() {
+        let item = try { KeyShareWire.next(mut it)? } catch { _ => fail malformed() }
+        out.push(KeyShareEntry {
+            group: item.group(),
+            key_exchange: item.key_exchange().to_vec(),
+        })
+    }
+    out
+}
+
+pub fn encode_offered_psks(v: OfferedPsks) -> Vec<u8> fails { Error } {
+    if v.identities.len() != v.binders.len() {
+        fail illegal()
+    }
+    let ids = Vec.with_capacity<PskIdentityWire.Fields>(v.identities.len())
+    for i in 0u64..v.identities.len() {
+        ids.push(PskIdentityWire.Fields {
+            identity: v.identities[i].identity.view_of(),
+            obfuscated_ticket_age: v.identities[i].obfuscated_ticket_age,
+        })
+    }
+    let binders = Vec.with_capacity<PskBinderWire.Fields>(v.binders.len())
+    for i in 0u64..v.binders.len() {
+        binders.push(PskBinderWire.Fields { tag: v.binders[i].view_of() })
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        OfferedPsksWire.append(mut out, identities: ids.view_of(), binders: binders.view_of())?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_offered_psks(b: [u8]) -> OfferedPsks fails { Error } {
+    let view = try { OfferedPsksWire.view(b)? } catch { _ => fail malformed() }
+    if view.identities().len() != view.binders().len() {
+        fail illegal()
+    }
+    let binders_wire_len = 2u64 + view.binders().bytes().len()
+    let identities: Vec<PskIdentity> = Vec.with_capacity(view.identities().len())
+    let id_it = view.identities().iter()
+    while !id_it.is_empty() {
+        let item = try { PskIdentityWire.next(mut id_it)? } catch { _ => fail malformed() }
+        identities.push(PskIdentity {
+            identity: item.identity().to_vec(),
+            obfuscated_ticket_age: item.obfuscated_ticket_age(),
+        })
+    }
+    let binders: Vec<Vec<u8>> = Vec.with_capacity(view.binders().len())
+    let b_it = view.binders().iter()
+    while !b_it.is_empty() {
+        let item = try { PskBinderWire.next(mut b_it)? } catch { _ => fail malformed() }
+        binders.push(item.tag().to_vec())
+    }
+    OfferedPsks {
+        identities,
+        binders,
+        binders_wire_len,
+    }
+}
+
+pub fn encode_padding(n: u64) -> Vec<u8> fails { Error } {
+    if n > MAX_EXTENSION_DATA_LEN {
+        fail malformed()
+    }
+    Vec.filled(n, 0u8)
+}
+
+pub fn decode_padding(b: [u8]) -> u64 fails { Error } {
+    for x in b {
+        if x != 0u8 {
+            fail illegal()
+        }
+    }
+    b.len()
+}
+
+/// Encodes TLS `trust_anchors` (`0xca34`) `TrustAnchorIdentifierList<1..2^16-1>` from `<1..255>`-prefixed OID arcs.
+pub fn encode_trust_anchors(encoded_ids: [u8]) -> Vec<u8> fails { Error } {
+    let pos = 0u64
+    while pos < encoded_ids.len() {
+        let item_len = encoded_ids[pos].to_u64()
+        if item_len == 0u64 || pos + 1u64 + item_len > encoded_ids.len() {
+            fail malformed()
+        }
+        pos += 1u64 + item_len
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        Opaque2NonEmptyWire.append(mut out, data: encoded_ids)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_trust_anchors(b: [u8]) -> Vec<u8> fails { Error } {
+    let view = try { Opaque2NonEmptyWire.view(b)? } catch { _ => fail malformed() }
+    let raw = view.data()
+    let pos = 0u64
+    while pos < raw.len() {
+        let item_len = raw[pos].to_u64()
+        if item_len == 0u64 || pos + 1u64 + item_len > raw.len() {
+            fail malformed()
+        }
+        pos += 1u64 + item_len
+    }
+    raw.to_vec()
+}
+
+pub fn encode_status_request(responders: [Vec<u8>], request_extensions: [u8]) -> Vec<u8> fails { Error } {
+    let items = Vec.with_capacity<ResponderIdWire.Fields>(responders.len())
+    for i in 0u64..responders.len() {
+        items.push(ResponderIdWire.Fields { id: responders[i].view_of() })
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        StatusRequestOfferWire.append(
+            mut out,
+            status_type: CERT_STATUS_TYPE_OCSP,
+            responders: items.view_of(),
+            request_extensions: request_extensions,
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_status_request(b: [u8]) -> (Vec<Vec<u8>>, Vec<u8>) fails { Error } {
+    let view = try { StatusRequestOfferWire.view(b)? } catch { _ => fail malformed() }
+    if view.status_type() != CERT_STATUS_TYPE_OCSP {
+        fail illegal()
+    }
+    let ids: Vec<Vec<u8>> = Vec.with_capacity(view.responders().len())
+    let it = view.responders().iter()
+    while !it.is_empty() {
+        let item = try { ResponderIdWire.next(mut it)? } catch { _ => fail malformed() }
+        ids.push(item.id().to_vec())
+    }
+    (ids, view.request_extensions().to_vec())
+}
+
+/// RFC 8446 §4.4.2.1 `CertificateStatus` (`status_type = ocsp (1)`, 24-bit DER `OCSPResponse<1..2^24-1>`).
+pub fn encode_ocsp_status_response(ocsp_der: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        OcspCertStatusWire.append(mut out, status_type: CERT_STATUS_TYPE_OCSP, ocsp_der: ocsp_der)?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_ocsp_status_response(b: [u8]) -> [u8] from { b } fails { Error } {
+    let view = try { OcspCertStatusWire.view(b)? } catch { _ => fail malformed() }
+    if view.status_type() != CERT_STATUS_TYPE_OCSP {
+        fail illegal()
+    }
+    view.ocsp_der()
+}
+
+pub fn encode_extensions(exts: [RawExtension]) -> Vec<u8> fails { Error } {
+    let fields = raw_extension_fields(exts)?
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        ExtensionBlockWire.append(mut out, entries: fields.view_of())?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_extensions(block: [u8]) -> Vec<RawExtension> fails { Error } {
+    let view = try { ExtensionBlockWire.view(block)? } catch { _ => fail malformed() }
+    collect_extensions(view.entries())?
+}
+
+/// Outer `encrypted_client_hello` (`0xfe0d`) offer (used for both real RFC 9849 ECH and GREASE ECH).
+pub struct OuterEch {
+    pub kdf_id: u16
+    pub aead_id: u16
+    pub config_id: u8
+    pub enc: Vec<u8>
+    pub payload: Vec<u8>
+}
+
+pub fn encode_outer_ech(v: OuterEch) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        OuterEchWire.append(
+            mut out,
+            ech_type: ECH_CLIENT_HELLO_OUTER,
+            kdf_id: v.kdf_id,
+            aead_id: v.aead_id,
+            config_id: v.config_id,
+            enc: v.enc.view_of(),
+            payload: v.payload.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_outer_ech(data: [u8]) -> OuterEch fails { Error } {
+    let view = try { OuterEchWire.view(data)? } catch { _ => fail malformed() }
+    if view.ech_type() != ECH_CLIENT_HELLO_OUTER {
+        fail illegal()
+    }
+    OuterEch {
+        kdf_id: view.kdf_id(),
+        aead_id: view.aead_id(),
+        config_id: view.config_id(),
+        enc: view.enc().to_vec(),
+        payload: view.payload().to_vec(),
+    }
+}
+
+pub fn encode_ech_inner_marker() -> Vec<u8> {
+    [ECH_CLIENT_HELLO_INNER].to_vec()
+}
+
+pub fn is_ech_inner_marker(data: [u8]) -> bool {
+    data.len() == 1u64 && data[0] == ECH_CLIENT_HELLO_INNER
+}
+
+pub fn encode_quic_transport_params(data: [u8]) -> Vec<u8> {
+    data.to_vec()
+}
+
+pub fn decode_quic_transport_params(data: [u8]) -> [u8] from { data } {
+    data
+}

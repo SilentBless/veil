@@ -1,0 +1,1018 @@
+namespace veil.http
+
+pub enum H2Event {
+    RequestReceived { stream_id: u32, head: RequestHead, body: Vec<u8> }
+    ResponseReceived { stream_id: u32, head: ResponseHead, body: Vec<u8> }
+    PeerSettingsAck
+    GoAway { last_stream_id: u32, error_code: u32 }
+}
+
+priv struct H2Stream {
+    id: u32
+    method: Method
+    tx_window: i64
+    rx_window: i64
+    sent: bool
+    done: bool
+    replied: bool
+    headers: Headers
+    request: Option<RequestHead>
+    response: Option<ResponseHead>
+    body: Vec<u8>
+    pending: Vec<u8>
+    offset: u64
+    fin: bool
+}
+
+priv fn H2Stream.new(id: u32, method: Method, tx_window: i64, rx_window: i64) -> H2Stream {
+    H2Stream {
+        id,
+        method,
+        tx_window,
+        rx_window,
+        sent: false,
+        done: false,
+        replied: false,
+        headers: Headers.new(),
+        request: .None,
+        response: .None,
+        body: Vec.new(),
+        pending: Vec.new(),
+        offset: 0u64,
+        fin: false,
+    }
+}
+
+priv struct H2StreamTable {
+    items: Vec<H2Stream>
+    next_id: u32
+    last_id: u32
+}
+
+@derive(Copy)
+priv struct H2Flow {
+    peer_max_frame: u32
+    local_max_frame: u32
+    peer_list: u64
+    local_list: u64
+    peer_streams: u32
+    local_streams: u32
+    peer_window: i64
+    local_window: i64
+    tx_window: i64
+    rx_window: i64
+}
+
+priv struct H2HeaderBlock {
+    bytes: Vec<u8>
+    stream_id: u32
+    fin: bool
+    continuations: u8
+}
+
+@derive(Copy)
+priv struct H2ResetWindow {
+    count: u32
+    history: [u64; 2]
+}
+
+pub struct Http2Connection {
+    client: bool
+    spec: H2FingerprintSpec
+    obs: H2ObservedFingerprint
+    preface: u64
+    got_settings: bool
+    awaiting_ack: bool
+    closed: bool
+    goaway: bool
+    tx: Vec<u8>
+    rx: Vec<u8>
+    streams: H2StreamTable
+    resets: H2ResetWindow
+    encoder: HpackEncoder
+    decoder: HpackDecoder
+    flow: H2Flow
+    block: H2HeaderBlock
+}
+
+priv fn h2_connection(client: bool, spec: H2FingerprintSpec) -> Http2Connection {
+    let tx: Vec<u8> = Vec.new()
+    let closed = (try h2_start(client, spec, mut tx)) is .Err(_)
+    let local = spec.settings.view_of()
+    let first_client_id = if spec.initial_stream_id >= 1u32 && spec.initial_stream_id % 2u32 == 1u32 {
+        spec.initial_stream_id
+    } else {
+        1u32
+    }
+    Http2Connection {
+        client,
+        spec: spec.clone(),
+        obs: H2ObservedFingerprint {
+            settings: Vec.new(),
+            conn_window_update: 0u32,
+            priorities: Vec.new(),
+            pseudo_order: Vec.new(),
+        },
+        preface: if client { H2_PREFACE.len() } else { 0u64 },
+        got_settings: false,
+        awaiting_ack: true,
+        closed,
+        goaway: false,
+        tx: move tx,
+        rx: Vec.new(),
+        streams: H2StreamTable {
+            items: Vec.new(),
+            next_id: if client { first_client_id } else { 2u32 },
+            last_id: 0u32,
+        },
+        resets: H2ResetWindow { count: 0u32, history: [0u64, 0u64] },
+        encoder: HpackEncoder.new(H2_DEFAULT_HEADER_TABLE_SIZE.to_u64(), spec.use_huffman),
+        decoder: HpackDecoder.new(h2_lookup(local, H2_HEADER_TABLE_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE).to_u64()),
+        flow: H2Flow {
+            peer_max_frame: H2_DEFAULT_MAX_FRAME_SIZE,
+            local_max_frame: h2_lookup(local, H2_MAX_FRAME_SIZE, H2_DEFAULT_MAX_FRAME_SIZE),
+            peer_list: std.u64.MAX,
+            local_list: h2_lookup(local, H2_MAX_HEADER_LIST_SIZE, H2_DEFAULT_MAX_HEADER_LIST_SIZE).to_u64(),
+            peer_streams: std.u32.MAX,
+            local_streams: h2_lookup(local, H2_MAX_CONCURRENT_STREAMS, H2_DEFAULT_LOCAL_MAX_STREAMS),
+            peer_window: H2_DEFAULT_WINDOW,
+            local_window: h2_lookup(local, H2_INITIAL_WINDOW_SIZE, H2_DEFAULT_WINDOW.to_u32()).to_i64(),
+            tx_window: H2_DEFAULT_WINDOW,
+            rx_window: H2_DEFAULT_WINDOW + spec.conn_window_update.to_i64(),
+        },
+        block: H2HeaderBlock {
+            bytes: Vec.new(),
+            stream_id: 0u32,
+            fin: false,
+            continuations: 0u8,
+        },
+    }
+}
+
+pub fn Http2Connection.new_client(spec: H2FingerprintSpec) -> Http2Connection {
+    h2_connection(true, spec)
+}
+
+pub fn Http2Connection.new_server() -> Http2Connection {
+    h2_connection(
+        false,
+        h2_profile(
+            [
+                h2_setting(H2_MAX_CONCURRENT_STREAMS, H2_DEFAULT_LOCAL_MAX_STREAMS),
+                h2_setting(H2_MAX_HEADER_LIST_SIZE, H2_DEFAULT_MAX_HEADER_LIST_SIZE),
+            ],
+            0u32,
+            [.Method, .Authority, .Scheme, .Path],
+        ),
+    )
+}
+
+pub fn Http2Connection.can_open_stream(c: Http2Connection) -> bool {
+    c.client && !c.closed && !c.goaway && c.streams.next_id <= H2_MAX_STREAM_ID && c.streams.items.len() < c.flow.peer_streams.to_u64()
+}
+
+pub fn Http2Connection.take_tx(mut c: Http2Connection) -> Vec<u8> {
+    let out = move c.tx
+    c.tx = Vec.new()
+    move out
+}
+
+pub fn Http2Connection.observed_fingerprint(c: Http2Connection) -> Option<H2ObservedFingerprint> {
+    if c.client || !c.got_settings {
+        .None
+    } else {
+        .Some(c.obs.clone())
+    }
+}
+
+priv fn h2_index(c: Http2Connection, id: u32) -> u64 {
+    for i in 0u64..c.streams.items.len() {
+        if c.streams.items[i].id == id {
+            return i
+        }
+    }
+    c.streams.items.len()
+}
+
+priv fn h2_field(name: str, value: str, mut fields: Headers) {
+    fields.items.push(Header { name: name.clone(), value: value.clone() })
+}
+
+priv fn h2_regular(h: Header) -> () fails { Error } {
+    validate_header_name_str(h.name)?
+    validate_header_value_str(h.value)?
+    for i in 0u64..h.name.len() {
+        if h.name.byte(i) != ascii_lower_byte(h.name.byte(i)) {
+            fail Error.ProtocolError
+        }
+    }
+    if h.name == "connection" || h.name == "proxy-connection" || h.name == "transfer-encoding" || h.name == "upgrade" || h.name == "keep-alive" {
+        fail Error.ProtocolError
+    }
+    if h.name == "te" && !ascii_eq_ignore_case_str(h.value, "trailers") {
+        fail Error.ProtocolError
+    }
+    if h.value.len() > 0u64 {
+        let a = h.value.byte(0)
+        let z = h.value.byte(h.value.len() - 1u64)
+        if a == ASCII_HTAB || a == ASCII_SP || z == ASCII_HTAB || z == ASCII_SP {
+            fail Error.ProtocolError
+        }
+    }
+}
+
+priv fn h2_fields(h: Headers, mut all: Headers) -> () fails { Error } {
+    for i in 0u64..h.len() {
+        let field = h.items[i]
+        let raw = std.bytes.of_str(field.name)
+        for j in 0u64..raw.len() {
+            raw[j] = ascii_lower_byte(raw[j])
+        }
+        let lower = Header {
+            name: h1_text(raw.view_of())?,
+            value: field.value.clone(),
+        }
+        h2_regular(lower)?
+        all.items.push(move lower)
+    }
+}
+
+priv fn h2_emit_headers(mut c: Http2Connection, id: u32, all: Headers, fin: bool, priority: Option<H2PrioritySpec>) -> () fails { Error } {
+    let left = c.flow.peer_list
+    for i in 0u64..all.len() {
+        let n = hp_size(all.items[i])
+        if n > left {
+            fail Error.HeaderListTooLarge
+        }
+        left -= n
+    }
+    let b: Vec<u8> = Vec.new()
+    let flags = if fin { H2_FLAG_END_STREAM } else { 0u8 }
+    match priority {
+        .Some(p) => {
+            if p.stream_dep == id || p.stream_dep > H2_MAX_STREAM_ID {
+                fail Error.ProtocolError
+            }
+            flags = flags | H2_FLAG_PRIORITY
+            let _ = try {
+                H2PriorityBlock.append(
+                    mut b,
+                    exclusive: if p.exclusive { 1u8 } else { 0u8 },
+                    stream_dep: p.stream_dep,
+                    weight: p.weight,
+                )?
+            } catch {
+                _ => fail Error.ProtocolError,
+            }
+        },
+        .None => {},
+    }
+    c.encoder.encode(all, mut b)
+    let at = 0u64
+    loop {
+        let n = b.len() - at
+        if n > c.flow.peer_max_frame.to_u64() {
+            n = c.flow.peer_max_frame.to_u64()
+        }
+        let f = if at == 0u64 { flags } else { 0u8 }
+        if at + n == b.len() {
+            f = f | H2_FLAG_END_HEADERS
+        }
+        h2_frame(
+            mut c.tx,
+            if at == 0u64 { H2_FRAME_HEADERS } else { H2_FRAME_CONTINUATION },
+            f,
+            id,
+            b[at..(at + n)],
+        )?
+        at += n
+        if at == b.len() {
+            break
+        }
+    }
+}
+
+priv fn h2_flush(mut c: Http2Connection, i: u64) -> () fails { Error } {
+    while c.streams.items[i].offset < c.streams.items[i].pending.len() && c.flow.tx_window > 0i64 && c.streams.items[i].tx_window > 0i64 {
+        let at = c.streams.items[i].offset
+        let n = c.streams.items[i].pending.len() - at
+        if n > c.flow.peer_max_frame.to_u64() {
+            n = c.flow.peer_max_frame.to_u64()
+        }
+        if n > c.flow.tx_window.to_u64() {
+            n = c.flow.tx_window.to_u64()
+        }
+        if n > c.streams.items[i].tx_window.to_u64() {
+            n = c.streams.items[i].tx_window.to_u64()
+        }
+        let end = at + n
+        let fin = c.streams.items[i].fin && end == c.streams.items[i].pending.len()
+        h2_frame(
+            mut c.tx,
+            H2_FRAME_DATA,
+            if fin { H2_FLAG_END_STREAM } else { 0u8 },
+            c.streams.items[i].id,
+            c.streams.items[i].pending[at..end],
+        )?
+        c.flow.tx_window -= n.to_i64()
+        c.streams.items[i].tx_window -= n.to_i64()
+        c.streams.items[i].offset = end
+        if fin {
+            c.streams.items[i].sent = true
+        }
+    }
+    if c.streams.items[i].offset == c.streams.items[i].pending.len() {
+        c.streams.items[i].pending.clear()
+        c.streams.items[i].offset = 0u64
+    }
+}
+
+pub fn Http2Connection.send_data(mut c: Http2Connection, stream_id: u32, data: [u8], end_stream: bool) -> () fails { Error } {
+    let i = h2_index(c, stream_id)
+    if c.closed || i == c.streams.items.len() || c.streams.items[i].sent || c.streams.items[i].fin || (!c.client && !c.streams.items[i].replied) {
+        fail Error.StreamClosed
+    }
+    if data.len() > DEFAULT_MAX_BODY_BYTES - (c.streams.items[i].pending.len() - c.streams.items[i].offset) {
+        fail Error.BodyTooLarge
+    }
+    if c.streams.items[i].offset > 0u64 {
+        c.streams.items[i].pending = c.streams.items[i].pending.slice(c.streams.items[i].offset, c.streams.items[i].pending.len())
+        c.streams.items[i].offset = 0u64
+    }
+    for j in 0u64..data.len() {
+        c.streams.items[i].pending.push(data[j])
+    }
+    c.streams.items[i].fin = end_stream
+    if c.streams.items[i].pending.len() == 0u64 && end_stream {
+        h2_frame(mut c.tx, H2_FRAME_DATA, H2_FLAG_END_STREAM, stream_id, data)?
+        c.streams.items[i].sent = true
+    } else {
+        h2_flush(mut c, i)?
+    }
+}
+
+pub fn Http2Connection.open_request(mut c: Http2Connection, head: RequestHead, body: [u8], end_stream: bool) -> u32 fails { Error } {
+    if !c.can_open_stream() {
+        fail Error.StreamClosed
+    }
+    if body.len() > DEFAULT_MAX_BODY_BYTES {
+        fail Error.BodyTooLarge
+    }
+    let fields = Headers.new()
+    h1_authority(head.authority)?
+    if head.method != .Connect {
+        h1_target(head.method, head.path)?
+        if head.scheme.len() == 0u64 {
+            fail Error.ProtocolError
+        }
+    }
+    for i in 0u64..4u64 {
+        match c.spec.pseudo_order[i] {
+            .Method => h2_field(":method", head.method.as_str(), mut fields),
+            .Authority => h2_field(":authority", head.authority, mut fields),
+            .Scheme => {
+                if head.method != .Connect {
+                    h2_field(":scheme", head.scheme, mut fields)
+                }
+            },
+            .Path => {
+                if head.method != .Connect {
+                    h2_field(":path", head.path, mut fields)
+                }
+            },
+        }
+    }
+    h2_fields(head.headers, mut fields)?
+    let id = c.streams.next_id
+    let fin = body.len() == 0u64 && end_stream
+    h2_emit_headers(mut c, id, fields, fin, c.spec.headers_priority)?
+    c.streams.next_id += 2u32
+    let s = H2Stream.new(id, head.method, c.flow.peer_window, c.flow.local_window)
+    s.sent = fin
+    c.streams.items.push(move s)
+    if body.len() > 0u64 {
+        c.send_data(id, body, end_stream)?
+    }
+    id
+}
+
+pub fn Http2Connection.send_response(mut c: Http2Connection, stream_id: u32, head: ResponseHead, body: [u8]) -> () fails { Error } {
+    let i = h2_index(c, stream_id)
+    if c.client || c.closed || i == c.streams.items.len() || c.streams.items[i].replied {
+        fail Error.StreamClosed
+    }
+    if body.len() > DEFAULT_MAX_BODY_BYTES {
+        fail Error.BodyTooLarge
+    }
+    if head.status < 100u16 || head.status > 599u16 || head.status == 101u16 {
+        fail Error.ProtocolError
+    }
+    if (h1_bodyless(head.status) || c.streams.items[i].method == .Head) && body.len() > 0u64 {
+        fail Error.ProtocolError
+    }
+    let fields = Headers.new()
+    h2_field(":status", "${head.status}", mut fields)
+    h2_fields(head.headers, mut fields)?
+    let fin = head.status >= 200u16 && body.len() == 0u64
+    h2_emit_headers(mut c, stream_id, fields, fin, .None)?
+    if head.status >= 200u16 {
+        c.streams.items[i].replied = true
+        c.streams.items[i].sent = fin
+        if !fin {
+            c.send_data(stream_id, body, true)?
+        }
+    }
+    h2_reap(mut c)?
+}
+
+// Count cancellations in the most recent 128 retired streams. No clock or I/O is required.
+priv fn h2_retire(mut c: Http2Connection, reset: bool) -> () fails { Error } {
+    c.resets.count -= (c.resets.history[1] >> 63).to_u32()
+    c.resets.history[1] = (c.resets.history[1] << 1) | (c.resets.history[0] >> 63)
+    c.resets.history[0] = c.resets.history[0] << 1
+    if reset {
+        c.resets.history[0] = c.resets.history[0] | 1u64
+        c.resets.count += 1u32
+        if c.resets.count > H2_RAPID_RESET_LIMIT {
+            fail Error.RapidResetDetected
+        }
+    }
+}
+
+priv fn h2_remove(mut c: Http2Connection, i: u64) -> () fails { Error } {
+    try {
+        let _ = c.streams.items.swap_remove(i)?
+    } catch {
+        _ => fail Error.ProtocolError,
+    }
+}
+
+priv fn h2_reap(mut c: Http2Connection) -> () fails { Error } {
+    let i = 0u64
+    while i < c.streams.items.len() {
+        if c.streams.items[i].sent && c.streams.items[i].done {
+            h2_remove(mut c, i)?
+            h2_retire(mut c, false)?
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn h2_finish(mut c: Http2Connection, i: u64, mut events: Vec<H2Event>) -> () fails { Error } {
+    let n = c.streams.items[i].body.len()
+    let id = c.streams.items[i].id
+    let headers = c.streams.items[i].headers
+    let f = h1_framing(headers)?
+    let exempt = false
+    if c.client {
+        match c.streams.items[i].response {
+            .None => fail Error.ProtocolError,
+            .Some(r) => {
+                if c.streams.items[i].method == .Head || h1_bodyless(r.status) {
+                    if n != 0u64 {
+                        fail Error.ProtocolError
+                    }
+                    exempt = true
+                }
+                if c.streams.items[i].method == .Connect && r.status / 100u16 == 2u16 {
+                    exempt = true
+                }
+            },
+        }
+    }
+    match f.length {
+        .Some(v) => {
+            if !exempt && v != n {
+                fail Error.ProtocolError
+            }
+        },
+        .None => {},
+    }
+    let body = std.mem.replace(mut c.streams.items[i].body, Vec.new())
+    if c.client {
+        match std.mem.replace(mut c.streams.items[i].response, .None) {
+            .Some(r) => events.push(.ResponseReceived {
+                stream_id: id,
+                head: move r,
+                body: move body,
+            }),
+            .None => fail Error.ProtocolError,
+        }
+    } else {
+        match std.mem.replace(mut c.streams.items[i].request, .None) {
+            .Some(r) => events.push(.RequestReceived {
+                stream_id: id,
+                head: move r,
+                body: move body,
+            }),
+            .None => fail Error.ProtocolError,
+        }
+    }
+    c.streams.items[i].done = true
+}
+
+priv fn h2_accept_headers(mut c: Http2Connection, mut events: Vec<H2Event>) -> () fails { Error } {
+    let id = c.block.stream_id
+    let i = h2_index(c, id)
+    let fields = c.decoder.decode(c.block.bytes.view_of(), c.flow.local_list)?
+    c.block.bytes.clear()
+    c.block.stream_id = 0u32
+    let trailers = match c.streams.items[i].request {
+        .Some(_) => true,
+        .None => match c.streams.items[i].response {
+            .Some(_) => true,
+            .None => false,
+        },
+    }
+    let regular = Headers.new()
+    let pseudo = Headers.new()
+    let order: Vec<PseudoHeader> = Vec.new()
+    for j in 0u64..fields.len() {
+        let h = fields.items[j]
+        if h.name.len() > 0u64 && h.name.byte(0) == ASCII_COLON {
+            if trailers || regular.len() > 0u64 || pseudo.contains(h.name) {
+                fail Error.ProtocolError
+            }
+            validate_header_value_str(h.value)?
+            if c.client {
+                if h.name != ":status" {
+                    fail Error.ProtocolError
+                }
+            } else if h.name == ":method" {
+                order.push(.Method)
+            } else if h.name == ":authority" {
+                order.push(.Authority)
+            } else if h.name == ":scheme" {
+                order.push(.Scheme)
+            } else if h.name == ":path" {
+                order.push(.Path)
+            } else {
+                fail Error.ProtocolError
+            }
+            pseudo.items.push(h.clone())
+        } else {
+            h2_regular(h)?
+            regular.items.push(h.clone())
+        }
+    }
+    if trailers {
+        if !c.block.fin || regular.contains("content-length") || regular.contains("host") {
+            fail Error.ProtocolError
+        }
+    } else if c.client {
+        let status_text = match pseudo.get(":status") {
+            .Some(s) => s.clone(),
+            .None => fail Error.ProtocolError,
+        }
+        let bytes = std.bytes.of_str(status_text)
+        if bytes.len() != 3u64 {
+            fail Error.ProtocolError
+        }
+        let status = h1_decimal(bytes.view_of())?.to_u16()
+        if status < 100u16 || status > 599u16 || status == 101u16 {
+            fail Error.ProtocolError
+        }
+        if status < 200u16 {
+            if c.block.fin {
+                fail Error.ProtocolError
+            }
+            events.push(.ResponseReceived {
+                stream_id: id,
+                head: ResponseHead { status, reason: "", headers: move regular },
+                body: Vec.new(),
+            })
+            return
+        }
+        c.streams.items[i].headers = regular.clone()
+        c.streams.items[i].response = .Some(ResponseHead { status, reason: "", headers: move regular })
+    } else {
+        let method = match pseudo.get(":method") {
+            .Some(s) => {
+                let b = std.bytes.of_str(s)
+                match Method.from_bytes(b.view_of()) {
+                    .Some(m) => m,
+                    .None => fail Error.ProtocolError,
+                }
+            },
+            .None => fail Error.ProtocolError,
+        }
+        let authority = match pseudo.get(":authority") {
+            .Some(s) => s.clone(),
+            .None => match regular.get("host") {
+                .Some(s) => s.clone(),
+                .None => fail Error.ProtocolError,
+            },
+        }
+        h1_authority(authority)?
+        if regular.get_all("host").len() > 1u64 {
+            fail Error.ProtocolError
+        }
+        match regular.get("host") {
+            .Some(s) => {
+                if !ascii_eq_ignore_case_str(authority, s) {
+                    fail Error.ProtocolError
+                }
+            },
+            .None => {},
+        }
+        let scheme = ""
+        let path = ""
+        if method == .Connect {
+            if pseudo.contains(":scheme") || pseudo.contains(":path") || !pseudo.contains(":authority") {
+                fail Error.ProtocolError
+            }
+        } else {
+            scheme = match pseudo.get(":scheme") {
+                .Some(s) => s.clone(),
+                .None => fail Error.ProtocolError,
+            }
+            path = match pseudo.get(":path") {
+                .Some(s) => s.clone(),
+                .None => fail Error.ProtocolError,
+            }
+            if scheme.len() == 0u64 {
+                fail Error.ProtocolError
+            }
+            h1_target(method, path)?
+        }
+        if c.obs.pseudo_order.len() == 0u64 {
+            c.obs.pseudo_order = move order
+            c.obs.first_stream_id = id
+            match c.decoder.mode {
+                .Some(huff) => {
+                    c.obs.use_huffman = huff
+                },
+                .None => {},
+            }
+        }
+        c.streams.items[i].method = method
+        c.streams.items[i].headers = regular.clone()
+        c.streams.items[i].request = .Some(RequestHead {
+            method,
+            scheme: move scheme,
+            authority: move authority,
+            path: move path,
+            headers: move regular,
+        })
+    }
+    if c.block.fin {
+        h2_finish(mut c, i, mut events)?
+    }
+}
+
+priv fn h2_settings(mut c: Http2Connection, b: [u8]) -> () fails { Error } {
+    let payload = try {
+        H2SettingsPayload.view(b)?
+    } catch {
+        _ => fail Error.FrameSizeError,
+    }
+    let entries = payload.entries()
+    for idx in 0u64..entries.len() {
+        let entry = try {
+            H2SettingWire.at(entries, idx)?
+        } catch {
+            _ => fail Error.FrameSizeError,
+        }
+        let id = entry.id()
+        let value = entry.value()
+        if !c.got_settings && !c.client {
+            c.obs.settings.push(h2_setting(id, value))
+        }
+        if id == H2_HEADER_TABLE_SIZE {
+            let capacity = if value > H2_MAX_ENCODER_TABLE_CAP { H2_MAX_ENCODER_TABLE_CAP } else { value }
+            if c.encoder.table.capacity != capacity.to_u64() {
+                c.encoder.resize(capacity.to_u64())
+            }
+        } else if id == H2_ENABLE_PUSH {
+            if value > 1u32 || (c.client && value != 0u32) {
+                fail Error.ProtocolError
+            }
+        } else if id == H2_MAX_CONCURRENT_STREAMS {
+            c.flow.peer_streams = value
+        } else if id == H2_INITIAL_WINDOW_SIZE {
+            if value > H2_MAX_STREAM_ID {
+                fail Error.ProtocolError
+            }
+            let change = value.to_i64() - c.flow.peer_window
+            for j in 0u64..c.streams.items.len() {
+                c.streams.items[j].tx_window += change
+                if c.streams.items[j].tx_window > H2_WINDOW_MAX {
+                    fail Error.ProtocolError
+                }
+            }
+            c.flow.peer_window = value.to_i64()
+        } else if id == H2_MAX_FRAME_SIZE {
+            if value < H2_DEFAULT_MAX_FRAME_SIZE || value > H2_MAX_FRAME_SIZE_UPPER {
+                fail Error.ProtocolError
+            }
+            c.flow.peer_max_frame = value
+        } else if id == H2_MAX_HEADER_LIST_SIZE {
+            c.flow.peer_list = value.to_u64()
+        } else if (id == H2_ENABLE_CONNECT_PROTOCOL || id == H2_NO_RFC7540_PRIORITIES) && value > 1u32 {
+            fail Error.ProtocolError
+        }
+    }
+    c.got_settings = true
+    h2_frame(mut c.tx, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0u32, b[0..0])?
+    for j in 0u64..c.streams.items.len() {
+        h2_flush(mut c, j)?
+    }
+}
+
+priv fn h2_is_idle(c: Http2Connection, id: u32) -> bool {
+    if c.client {
+        id >= c.streams.next_id || id % 2u32 == 0u32
+    } else {
+        id > c.streams.last_id || id % 2u32 == 0u32
+    }
+}
+
+priv fn h2_credit(mut c: Http2Connection, id: u32, i: u64, b: [u8]) -> () fails { Error } {
+    let v = try {
+        H2WindowUpdatePayload.view(b)?
+    } catch {
+        _ => fail Error.FrameSizeError,
+    }
+    let n = v.increment()
+    if n == 0u32 {
+        fail Error.ProtocolError
+    }
+    if id == 0u32 {
+        c.flow.tx_window += n.to_i64()
+        if c.flow.tx_window > H2_WINDOW_MAX {
+            fail Error.ProtocolError
+        }
+        if !c.client && c.streams.last_id == 0u32 && c.obs.conn_window_update == 0u32 {
+            c.obs.conn_window_update = n
+        }
+        for j in 0u64..c.streams.items.len() {
+            h2_flush(mut c, j)?
+        }
+    } else if i < c.streams.items.len() {
+        c.streams.items[i].tx_window += n.to_i64()
+        if c.streams.items[i].tx_window > H2_WINDOW_MAX {
+            fail Error.ProtocolError
+        }
+        h2_flush(mut c, i)?
+    } else if h2_is_idle(c, id) {
+        fail Error.ProtocolError
+    }
+}
+
+priv fn h2_header_frame(mut c: Http2Connection, typ: u8, flags: u8, id: u32, i: u64, b: [u8], mut events: Vec<H2Event>) -> () fails { Error } {
+    if id == 0u32 {
+        fail Error.ProtocolError
+    }
+    let part = b
+    if typ == H2_FRAME_HEADERS {
+        if i == c.streams.items.len() {
+            if c.client || c.goaway || id % 2u32 == 0u32 || id <= c.streams.last_id || i >= c.flow.local_streams.to_u64() {
+                fail Error.ProtocolError
+            }
+            c.streams.last_id = id
+            c.streams.items.push(H2Stream.new(id, .Get, c.flow.peer_window, c.flow.local_window))
+        } else if c.streams.items[i].done {
+            fail Error.StreamClosed
+        }
+        part = h2_payload(b, flags)?
+        if (flags & H2_FLAG_PRIORITY) != 0u8 {
+            let p = h2_priority(part, 0u64, id)?
+            if !c.client && c.obs.pseudo_order.is_empty() {
+                c.obs.headers_priority = .Some(p)
+            }
+            part = part[H2_PRIORITY_PAYLOAD_LEN..part.len()]
+        }
+        c.block.stream_id = id
+        c.block.fin = (flags & H2_FLAG_END_STREAM) != 0u8
+        c.block.continuations = 0u8
+    } else {
+        if c.block.stream_id != id {
+            fail Error.ProtocolError
+        }
+        c.block.continuations += 1u8
+        if c.block.continuations > H2_MAX_CONTINUATIONS {
+            fail Error.ContinuationFloodDetected
+        }
+    }
+    if part.len() > c.flow.local_list - c.block.bytes.len() {
+        fail Error.ContinuationFloodDetected
+    }
+    for j in 0u64..part.len() {
+        c.block.bytes.push(part[j])
+    }
+    if (flags & H2_FLAG_END_HEADERS) != 0u8 {
+        h2_accept_headers(mut c, mut events)?
+    }
+}
+
+priv fn h2_data_frame(mut c: Http2Connection, flags: u8, id: u32, i: u64, b: [u8], mut events: Vec<H2Event>) -> () fails { Error } {
+    if id == 0u32 || i == c.streams.items.len() || c.streams.items[i].done {
+        fail Error.ProtocolError
+    }
+    if c.client {
+        match c.streams.items[i].response {
+            .None => fail Error.ProtocolError,
+            .Some(_) => {},
+        }
+    }
+    c.flow.rx_window -= b.len().to_i64()
+    c.streams.items[i].rx_window -= b.len().to_i64()
+    if c.flow.rx_window < 0i64 || c.streams.items[i].rx_window < 0i64 {
+        fail Error.ProtocolError
+    }
+    let data = h2_payload(b, flags)?
+    if data.len() > DEFAULT_MAX_BODY_BYTES - c.streams.items[i].body.len() {
+        fail Error.BodyTooLarge
+    }
+    for j in 0u64..data.len() {
+        c.streams.items[i].body.push(data[j])
+    }
+    let conn_target = H2_DEFAULT_WINDOW + c.spec.conn_window_update.to_i64()
+    if c.flow.rx_window <= conn_target / 2i64 {
+        h2_window(mut c.tx, 0u32, (conn_target - c.flow.rx_window).to_u32())?
+        c.flow.rx_window = conn_target
+    }
+    if (flags & H2_FLAG_END_STREAM) != 0u8 {
+        h2_finish(mut c, i, mut events)?
+    } else if c.streams.items[i].rx_window <= c.flow.local_window / 2i64 && c.streams.items[i].rx_window < c.flow.local_window {
+        h2_window(mut c.tx, id, (c.flow.local_window - c.streams.items[i].rx_window).to_u32())?
+        c.streams.items[i].rx_window = c.flow.local_window
+    }
+}
+
+priv fn h2_receive(mut c: Http2Connection, typ: u8, flags: u8, id: u32, b: [u8], mut events: Vec<H2Event>) -> () fails { Error } {
+    if !c.got_settings && (typ != H2_FRAME_SETTINGS || (flags & H2_FLAG_ACK) != 0u8) {
+        fail Error.ProtocolError
+    }
+    if c.block.stream_id != 0u32 && (typ != H2_FRAME_CONTINUATION || id != c.block.stream_id) {
+        fail Error.ProtocolError
+    }
+    let i = h2_index(c, id)
+    if typ == H2_FRAME_SETTINGS {
+        if id != 0u32 {
+            fail Error.ProtocolError
+        }
+        if (flags & H2_FLAG_ACK) != 0u8 {
+            if b.len() != 0u64 {
+                fail Error.FrameSizeError
+            }
+            if !c.awaiting_ack {
+                fail Error.ProtocolError
+            }
+            c.awaiting_ack = false
+            events.push(.PeerSettingsAck)
+        } else {
+            h2_settings(mut c, b)?
+        }
+    } else if typ == H2_FRAME_PING {
+        if id != 0u32 {
+            fail Error.ProtocolError
+        }
+        if b.len() != H2_PING_PAYLOAD_LEN {
+            fail Error.FrameSizeError
+        }
+        if (flags & H2_FLAG_ACK) == 0u8 {
+            h2_frame(mut c.tx, H2_FRAME_PING, H2_FLAG_ACK, 0u32, b)?
+        }
+    } else if typ == H2_FRAME_GOAWAY {
+        if id != 0u32 {
+            fail Error.ProtocolError
+        }
+        let (ga, _) = try {
+            H2GoAwayHeader.read(b)?
+        } catch {
+            _ => fail Error.FrameSizeError,
+        }
+        c.goaway = true
+        events.push(.GoAway { last_stream_id: ga.last_stream_id(), error_code: ga.error_code() })
+    } else if typ == H2_FRAME_WINDOW_UPDATE {
+        h2_credit(mut c, id, i, b)?
+    } else if typ == H2_FRAME_RST_STREAM {
+        if id == 0u32 || h2_is_idle(c, id) {
+            fail Error.ProtocolError
+        }
+        if b.len() != H2_RST_STREAM_PAYLOAD_LEN {
+            fail Error.FrameSizeError
+        }
+        if i < c.streams.items.len() {
+            h2_remove(mut c, i)?
+            h2_retire(mut c, true)?
+        }
+    } else if typ == H2_FRAME_PRIORITY {
+        if id == 0u32 {
+            fail Error.ProtocolError
+        }
+        if b.len() != H2_PRIORITY_PAYLOAD_LEN {
+            fail Error.FrameSizeError
+        }
+        let p = h2_priority(b, 0u64, id)?
+        if !c.client && c.streams.last_id == 0u32 {
+            if c.obs.priorities.len() >= H2_MAX_OBSERVED_PRIORITIES {
+                fail Error.ProtocolError
+            }
+            c.obs.priorities.push((id, p))
+        }
+    } else if typ == H2_FRAME_HEADERS || typ == H2_FRAME_CONTINUATION {
+        h2_header_frame(mut c, typ, flags, id, i, b, mut events)?
+    } else if typ == H2_FRAME_DATA {
+        h2_data_frame(mut c, flags, id, i, b, mut events)?
+    } else if typ == H2_FRAME_PUSH_PROMISE {
+        fail Error.ProtocolError
+    }
+    h2_reap(mut c)?
+}
+
+priv fn h2_feed(mut c: Http2Connection, bytes: [u8]) -> Vec<H2Event> fails { Error } {
+    let events: Vec<H2Event> = Vec.new()
+    let at = 0u64
+    while c.preface < H2_PREFACE.len() && at < bytes.len() {
+        if bytes[at] != H2_PREFACE.byte(c.preface) {
+            fail Error.ProtocolError
+        }
+        c.preface += 1u64
+        at += 1u64
+    }
+    while at < bytes.len() {
+        if c.rx.len() == 0u64 && bytes.len() - at >= H2_FRAME_HEADER_LEN {
+            let hdr = try {
+                H2FrameHeader.view(bytes[at..(at + H2_FRAME_HEADER_LEN)])?
+            } catch {
+                _ => fail Error.FrameSizeError,
+            }
+            let n = hdr.length().to_u64()
+            if n > c.flow.local_max_frame.to_u64() {
+                fail Error.FrameSizeError
+            }
+            if bytes.len() - at >= H2_FRAME_HEADER_LEN + n {
+                let (frame, _) = try {
+                    H2Frame.read(bytes[at..(at + H2_FRAME_HEADER_LEN + n)])?
+                } catch {
+                    _ => fail Error.FrameSizeError,
+                }
+                h2_receive(mut c, frame.kind(), frame.flags(), frame.stream_id(), frame.payload(), mut events)?
+                at += H2_FRAME_HEADER_LEN + n
+                continue
+            }
+        }
+        if c.rx.len() < H2_FRAME_HEADER_LEN {
+            while c.rx.len() < H2_FRAME_HEADER_LEN && at < bytes.len() {
+                c.rx.push(bytes[at])
+                at += 1u64
+            }
+            if c.rx.len() < H2_FRAME_HEADER_LEN {
+                break
+            }
+        }
+        let hdr = try {
+            H2FrameHeader.view(c.rx[0..H2_FRAME_HEADER_LEN])?
+        } catch {
+            _ => fail Error.FrameSizeError,
+        }
+        let n = hdr.length().to_u64()
+        if n > c.flow.local_max_frame.to_u64() {
+            fail Error.FrameSizeError
+        }
+        while c.rx.len() < n + H2_FRAME_HEADER_LEN && at < bytes.len() {
+            c.rx.push(bytes[at])
+            at += 1u64
+        }
+        if c.rx.len() == n + H2_FRAME_HEADER_LEN {
+            let buf = move c.rx
+            c.rx = Vec.new()
+            let frame = try {
+                H2Frame.view(buf.view_of())?
+            } catch {
+                _ => fail Error.FrameSizeError,
+            }
+            h2_receive(mut c, frame.kind(), frame.flags(), frame.stream_id(), frame.payload(), mut events)?
+        }
+    }
+    move events
+}
+
+pub fn Http2Connection.feed(mut c: Http2Connection, bytes: [u8]) -> Vec<H2Event> fails { Error } {
+    if c.closed {
+        fail Error.StreamClosed
+    }
+    try {
+        h2_feed(mut c, bytes)?
+    } catch {
+        e => {
+            let code = match e {
+                .RapidResetDetected | .ContinuationFloodDetected | .HeaderListTooLarge => H2_ERR_ENHANCE_YOUR_CALM,
+                .HpackDecodeFailed => H2_ERR_COMPRESSION_ERROR,
+                .FrameSizeError => H2_ERR_FRAME_SIZE_ERROR,
+                _ => H2_ERR_PROTOCOL_ERROR,
+            }
+            let payload = [0u8; 8]
+            if (try H2GoAwayHeader.encode(mut payload, reserved: 0u8, last_stream_id: c.streams.last_id, error_code: code)) is .Ok(_) {
+                if (try h2_frame(mut c.tx, H2_FRAME_GOAWAY, 0u8, 0u32, payload)) is .Err(_) {
+                    c.closed = true
+                }
+            }
+            c.closed = true
+            fail e
+        },
+    }
+}

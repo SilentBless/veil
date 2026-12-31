@@ -1,0 +1,1223 @@
+namespace tests.attacks
+
+priv fn sample_key(i: u8, ec: bool) -> veil.pki.SigningKey {
+    let raw = [0u8; 32]
+    raw[31] = i
+    if ec {
+        .P256(raw)
+    } else {
+        .Ed25519(raw)
+    }
+}
+
+priv fn sample_spec(subject: str, parent: str, ca: bool) -> veil.pki.CertSpec {
+    veil.pki.CertSpec {
+        subject_cn: subject.clone(),
+        issuer_cn: parent.clone(),
+        not_before: -1000000000i64,
+        not_after: 3000000000i64,
+        is_ca: ca,
+        key_cert_sign: ca,
+        server_auth: !ca,
+        sans: Vec.new(),
+        permitted: Vec.new(),
+        excluded: Vec.new(),
+    }
+}
+
+priv struct Fixture {
+    chain: Vec<Vec<u8>>
+    roots: veil.pki.TrustStore
+}
+
+priv fn fixture(
+    root: veil.pki.CertSpec,
+    mid: veil.pki.CertSpec,
+    leaf: veil.pki.CertSpec,
+    ec: bool,
+) -> Fixture fails { veil.pki.Error } {
+    let r = sample_key(1u8, ec)
+    let m = sample_key(2u8, ec)
+    let l = sample_key(3u8, ec)
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(veil.pki.build_x509_der(root, r, r)?)?
+    let chain: Vec<Vec<u8>> = Vec.new()
+    chain.push(veil.pki.build_x509_der(leaf, l, m)?)
+    chain.push(veil.pki.build_x509_der(mid, m, r)?)
+    Fixture {
+        chain: chain,
+        roots: roots,
+    }
+}
+
+priv fn sample_leaf(s: str) -> veil.pki.CertSpec {
+    let c = sample_spec("victim.example", "middle", false)
+    if s.len() != 0u64 {
+        c.sans.push(.Dns(s.clone()))
+    }
+    c
+}
+
+priv fn pinned(der: [u8]) -> Fixture fails { veil.pki.Error } {
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(der)?
+    let chain: Vec<Vec<u8>> = Vec.new()
+    chain.push(der.to_vec())
+    Fixture {
+        roots: roots,
+        chain: chain,
+    }
+}
+
+priv fn checked(
+    f: Fixture,
+    host: str,
+    opts: veil.pki.VerifyOptions,
+) -> Result<veil.pki.Cert, veil.pki.Error> {
+    try veil.pki.verify_chain(f.chain, .Some(host.clone()), f.roots, opts)
+}
+
+priv fn error_is(r: Result<veil.pki.Cert, veil.pki.Error>, want: veil.pki.Error) -> bool {
+    match r {
+        .Err(e) => e == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn self_signed_p256_cert(
+    host: str,
+    scalar_byte: u8,
+) -> (Vec<u8>, veil.pki.SigningKey) fails { veil.pki.Error } {
+    let key = veil.pki.SigningKey.P256 {
+        scalar: [scalar_byte; 32],
+    }
+    let spec = veil.pki.CertSpec {
+        subject_cn: host.clone(),
+        issuer_cn: host.clone(),
+        not_before: 1700000000i64,
+        not_after: 1800000000i64,
+        client_auth: false,
+        sans: [veil.pki.SanEntry.Dns {
+            name: host.clone(),
+        }].to_vec(),
+        permitted: Vec.new(),
+        excluded: Vec.new(),
+    }
+    let der = veil.pki.build_x509_der(spec, key, key)?
+    (der, key)
+}
+
+test "only a complete leftmost wildcard matches one DNS label" {
+    let k = sample_key(3u8, false)
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    for pattern in ["*", "*.com", "sub.*.example.com", "a*.example.com", "*.example.com"] {
+        let spec = sample_leaf(pattern)
+        let f = pinned(veil.pki.build_x509_der(spec, k, k)?)?
+        for host in [
+            "foo.example.com",
+            "a.b.example.com",
+            "sub.x.example.com",
+            "abc.example.com",
+            "x.com",
+            "x",
+            "example.com",
+            "victim.example",
+        ] {
+            let got = checked(f, host, opts)
+            if pattern == "*.example.com"
+                && (host == "foo.example.com" || host == "abc.example.com")
+            {
+                assert got is .Ok(_)
+            } else {
+                assert error_is(got, .HostnameMismatch)
+            }
+        }
+    }
+    let no_san = pinned(veil.pki.build_x509_der(sample_leaf(""), k, k)?)?
+    assert error_is(checked(no_san, "victim.example", opts), .MissingSubjectAltName)
+}
+
+test "DNS constraints intersect across issuers and include unrequested SANs" {
+    let root = sample_spec("root", "root", true)
+    let mid = sample_spec("middle", "root", true)
+    let leaf = sample_leaf("a.corp.example")
+    root.permitted.push(.Dns(".corp.example"))
+    mid.excluded.push(.Dns("secret.corp.example"))
+    let f = fixture(root, mid, leaf, false)?
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    assert checked(f, "a.corp.example", opts) is .Ok(_)
+
+    opts.max_name_constraint_checks = 1u64
+    assert error_is(checked(f, "a.corp.example", opts), .NameConstraintBudgetExceeded)
+
+    opts.max_name_constraint_checks = 10u64
+    leaf.sans.push(.Dns("unrelated.com"))
+    let g = fixture(root, mid, leaf, false)?
+    assert error_is(checked(g, "a.corp.example", opts), .NameConstraintViolation)
+
+    leaf.sans[1] = .Dns("secret.corp.example")
+    let h = fixture(root, mid, leaf, false)?
+    assert error_is(checked(h, "a.corp.example", opts), .NameConstraintViolation)
+}
+
+test "permitted IPv4 and IPv6 networks cannot override an excluded subnet" {
+    let mid = sample_spec("middle", "root", true)
+    let leaf = sample_leaf("dns.test")
+    let root = sample_spec("root", "root", true)
+    let a = [10u8, 2u8, 3u8, 4u8]
+    let v = [0u8; 16]
+    v[0] = 0x20u8
+    v[1] = 1u8
+    let m = [0u8; 16]
+    m[0] = 255u8
+    m[1] = 255u8
+    root.permitted.push(.Ip4Cidr {
+        addr: a,
+        mask: [255u8, 0u8, 0u8, 0u8],
+    })
+    root.permitted.push(.Ip6Cidr {
+        addr: v,
+        mask: m,
+    })
+    leaf.sans.push(.Ip4(a))
+    leaf.sans.push(.Ip6(v))
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    let f = fixture(root, mid, leaf, false)?
+    assert checked(f, "10.2.3.4", opts) is .Ok(_)
+    assert checked(f, "2001::", opts) is .Ok(_)
+
+    mid.excluded.push(.Ip6Cidr {
+        addr: v,
+        mask: m,
+    })
+    let g = fixture(root, mid, leaf, false)?
+    assert error_is(checked(g, "10.2.3.4", opts), .NameConstraintViolation)
+
+    mid.excluded = Vec.new()
+    leaf.sans.push(.Ip4([11u8, 2u8, 3u8, 4u8]))
+    let outside = fixture(root, mid, leaf, false)?
+    assert error_is(checked(outside, "dns.test", opts), .NameConstraintViolation)
+
+    let _ = leaf.sans.pop()?
+    mid.excluded.push(.Ip4Cidr {
+        addr: a,
+        mask: [255u8; 4],
+    })
+    let h = fixture(root, mid, leaf, false)?
+    assert error_is(checked(h, "2001::", opts), .NameConstraintViolation)
+}
+
+test "RFC 8879 enforces declared size before and during decompression" {
+    let b = Vec.filled(32u64, 0x41u8)
+    for alg in [veil.pki.CertCompressionAlg.Brotli, .Zlib] {
+        assert veil.pki.CertCompressionAlg.from_id(alg.id()) is .Some(v) && v == alg
+        let z = veil.pki.compress_certificate_body(alg, b)?
+        assert veil.pki.decompress_certificate_body(alg, z, 32u32, 32u64)?.eq(b)
+        let oversized = try veil.pki.decompress_certificate_body(alg, z, 32u32, 31u64)
+        assert oversized is .Err(.DecompressionLimitExceeded)
+        let small = try veil.pki.decompress_certificate_body(alg, z, 1u32, 1u64)
+        assert small is .Err(_)
+        let long = try veil.pki.decompress_certificate_body(
+            alg,
+            z,
+            33u32,
+            veil.pki.DEFAULT_MAX_CERT_UNCOMPRESSED,
+        )
+        assert long is .Err(.DecompressionFailed)
+    }
+}
+
+test "RSA strength excludes leading zero octets and counts the top bit" {
+    let n = Vec.filled(257u64, 0xffu8)
+    n[0] = 0u8
+    n[1] = 127u8
+    let key = veil.pki.SubjectPublicKey.Rsa {
+        n: n,
+        e: b"\x01\x00\x01".to_vec(),
+    }
+    assert (try veil.pki.verify_transcript_signature(key, 0x0804u16, b"msg", b""))
+        is .Err(.WeakRsaModulus)
+}
+
+test "Chrome verification checks every issuer and excludes client-only leaves" {
+    let root = sample_spec("root", "root", true)
+    let mid = sample_spec("middle", "root", true)
+    let leaf = sample_leaf("dns.test")
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    mid.is_ca = false
+    assert error_is(checked(fixture(root, mid, leaf, false)?, "dns.test", opts), .NotACa)
+
+    mid.is_ca = true
+    leaf.server_auth = false
+    leaf.client_auth = true
+    assert error_is(
+        checked(fixture(root, mid, leaf, false)?, "dns.test", opts),
+        .InvalidExtendedKeyUsage,
+    )
+
+    leaf.server_auth = true
+    let upper = sample_spec("upper", "root", true)
+    upper.path_len = .Some(0u32)
+    mid.issuer_cn = "upper"
+    let f = fixture(root, mid, leaf, false)?
+    f.chain[1] = veil.pki.build_x509_der(
+        mid,
+        sample_key(2u8, false),
+        sample_key(4u8, false),
+    )?
+    f.chain.push(
+        veil.pki.build_x509_der(
+            upper,
+            sample_key(4u8, false),
+            sample_key(1u8, false),
+        )?,
+    )
+    assert error_is(checked(f, "dns.test", opts), .PathLengthExceeded)
+}
+
+test "malformed SAN and unknown critical extension fail during decoding" {
+    let k = sample_key(3u8, false)
+    let der = veil.pki.build_x509_der(sample_leaf("good.exampleZ.evil.test"), k, k)?
+    let at = std.bytes.find(der, 0u64, der.len(), b"good.exampleZ.evil.test")
+    assert at < der.len()
+    for invalid in [0u8, 10u8, 32u8, 127u8] {
+        let b = der.clone()
+        b[at + 12u64] = invalid
+        assert error_is(try veil.pki.Cert.from_der(b), .MalformedDer)
+    }
+    let pos = std.bytes.find(der, 0u64, der.len(), b"\x55\x1d\x13")
+    assert pos < der.len()
+    der[pos + 2u64] = 120u8
+    assert error_is(try veil.pki.Cert.from_der(der), .UnknownCriticalExtension)
+}
+
+priv fn engine_configs(
+    profile: veil.tls.ClientHelloSpec,
+    group: veil.tls.NamedGroup,
+    alg: veil.pki.CertCompressionAlg,
+) -> (veil.tls.ClientConfig, veil.tls.ServerConfig) fails { veil.tls.Error } {
+    let key = veil.pki.SigningKey.P256 {
+        scalar: [7u8; 32],
+    }
+    let host = "localhost"
+    let spec = veil.pki.CertSpec {
+        subject_cn: host.clone(),
+        issuer_cn: host.clone(),
+        not_before: 1700000000i64,
+        not_after: 1800000000i64,
+        client_auth: true,
+        sans: [veil.pki.SanEntry.Dns {
+            name: host.clone(),
+        }].to_vec(),
+        permitted: Vec.new(),
+        excluded: Vec.new(),
+    }
+    let trust = veil.pki.TrustStore.new()
+    let der = try {
+        let cert = veil.pki.build_x509_der(spec, key, key)?
+        trust.add_der(cert)?
+        cert
+    } catch {
+        z => fail veil.tls.Error.Pki {
+            kind: z,
+        },
+    }
+    let c = veil.tls.ClientConfig {
+        spec: profile.clone(),
+        server_name: .Some(host),
+        alpn_override: .None,
+        roots: trust,
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+    }
+    let s = veil.tls.ServerConfig {
+        cert_chain: [der].to_vec(),
+        signing_key: key,
+        alpn_protocols: ["h2"].to_vec(),
+        supported_groups: [group].to_vec(),
+        cert_compression: .Some(alg),
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .Some([42u8; 32]),
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+    }
+    (c, s)
+}
+
+priv fn engine_pair(
+    c: veil.tls.ClientConfig,
+    s: veil.tls.ServerConfig,
+    seed: u8,
+) -> (veil.tls.ClientEngine, veil.tls.ServerEngine, veil.tls.EngineStepOutput)
+    fails { veil.tls.Error }
+{
+    let cs = [0u8; 32]
+    cs[0] = seed
+    let ss = cs
+    ss[1] = 1u8
+    let (client, out) = veil.tls.ClientEngine.start(
+        c,
+        veil.tls.ClientRandomMaterial.from_seed(cs),
+    )?
+    let server = veil.tls.ServerEngine.new(
+        s,
+        veil.tls.ServerRandomMaterial.from_seed(ss),
+    )
+    (client, server, out)
+}
+
+priv fn finish_engine_pair(
+    mut c: veil.tls.ClientEngine,
+    mut s: veil.tls.ServerEngine,
+    flight: veil.tls.EngineStepOutput,
+) -> (veil.tls.EngineStepOutput, veil.tls.EngineStepOutput) fails { veil.tls.Error } {
+    let completed = veil.tls.EngineStepOutput {}
+    let server = veil.tls.EngineStepOutput {}
+    for chunk in flight.tx {
+        let n = chunk.bytes.len()
+        let _ = c.feed(chunk.level, chunk.bytes[0..1])?
+        let step = c.feed(chunk.level, chunk.bytes[1..n])?
+        for reply in step.tx {
+            server = s.feed(reply.level, reply.bytes)?
+        }
+        if step.handshake_complete {
+            completed = step.clone()
+        }
+    }
+    (completed, server)
+}
+
+test "engine retries once for a fresh P256 share" {
+    let (cfg, srv) = engine_configs(veil.tls.ClientHelloSpec.safari26_4(), .Secp256r1, .Zlib)?
+    let (c, s, first) = engine_pair(cfg, srv, 4u8)?
+    let retry = s.feed(.Initial, first.tx[0].bytes)?
+    let second = c.feed(.Initial, retry.tx[0].bytes)?
+    let duplicate = c.clone()
+    assert (try duplicate.feed(.Initial, retry.tx[0].bytes))
+        is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+    let flight = s.feed(.Initial, second.tx[0].bytes)?
+    let (client, server) = finish_engine_pair(mut c, mut s, flight)?
+    assert client.handshake_complete && server.handshake_complete
+}
+
+test "engine resumes using a ticket and authenticates its binder" {
+    let (cfg, srv) = engine_configs(veil.tls.ClientHelloSpec.safari26_4(), .X25519, .Zlib)?
+    let (c, s, first) = engine_pair(cfg, srv, 5u8)?
+    let flight = s.feed(.Initial, first.tx[0].bytes)?
+    let _ = finish_engine_pair(mut c, mut s, flight)?
+
+    let issued = s.issue_new_session_ticket(60u32)?
+    let received = c.feed(.Application, issued)?
+    let cache = veil.tls.SessionCache.new()
+    cache.put("localhost", received.new_tickets[0])
+    cfg.resumption = cache.take("localhost", 1010u64)
+    cfg.now_ms = 1010u64
+
+    let (resumed, peer, offer) = engine_pair(cfg, srv, 6u8)?
+    let bad = offer.tx[0].bytes.clone()
+    let n = bad.len()
+    bad[n - 1u64] ^= 1u8
+    let other = peer.clone()
+    assert (try other.feed(.Initial, bad))
+        is .Err(veil.tls.Error.ProtocolAlert { alert: .DecryptError })
+
+    let accepted = peer.feed(.Initial, offer.tx[0].bytes)?
+    for msg in accepted.tx {
+        assert msg.bytes[0] != veil.tls.HS_CERTIFICATE
+            && msg.bytes[0] != veil.tls.HS_COMPRESSED_CERTIFICATE
+            && msg.bytes[0] != veil.tls.HS_CERTIFICATE_VERIFY
+    }
+    let (left, right) = finish_engine_pair(mut resumed, mut peer, accepted)?
+    assert left.handshake_complete
+        && right.handshake_complete
+        && left.resumed_psk
+        && right.resumed_psk
+}
+
+test "engine rejects downgrade markers and plaintext across the key boundary" {
+    let (cfg, srv) = engine_configs(veil.tls.ClientHelloSpec.safari26_4(), .X25519, .Zlib)?
+    let (c, s, first) = engine_pair(cfg, srv, 9u8)?
+    let flight = s.feed(.Initial, first.tx[0].bytes)?
+
+    let wire = flight.tx[0].bytes.clone()
+    let alternate = c.clone()
+    wire.push(veil.tls.HS_ENCRYPTED_EXTENSIONS)
+    assert (try alternate.feed(.Initial, wire))
+        is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+
+    for marker in [veil.tls.DOWNGRADE_TLS12_SENTINEL, veil.tls.DOWNGRADE_TLS11_SENTINEL] {
+        let peer = c.clone()
+        let sh = flight.tx[0].bytes.clone()
+        for i in 0u64..8u64 {
+            sh[30u64 + i] = marker[i]
+        }
+        assert (try peer.feed(.Initial, sh))
+            is .Err(veil.tls.Error.ProtocolAlert { alert: .IllegalParameter })
+    }
+}
+
+priv fn endpoint_configs(
+    hybrid: bool,
+) -> (veil.tls.ClientConfig, veil.tls.ServerConfig) fails { veil.quic.Error } {
+    let trust = veil.pki.TrustStore.new()
+    let (der, key) = try {
+        let (cert, signing) = veil.pki.localhost_self_signed_p256([37u8; 32], 1750000000i64)?
+        trust.add_der(cert)?
+        (cert, signing)
+    } catch {
+        z => fail veil.quic.Error.Tls {
+            kind: .Pki {
+                kind: z,
+            },
+        },
+    }
+    let profile = veil.tls.ClientHelloSpec.chrome157()
+    let group = if hybrid {
+        veil.tls.NamedGroup.X25519MlKem768
+    } else {
+        veil.tls.NamedGroup.X25519
+    }
+    if !hybrid {
+        profile.key_share_groups = [group].to_vec()
+    }
+    let c = veil.tls.ClientConfig {
+        spec: move profile,
+        server_name: .Some("localhost"),
+        alpn_override: .Some(["h3"].to_vec()),
+        roots: move trust,
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 0u64,
+    }
+    let s = veil.tls.ServerConfig {
+        cert_chain: [der].to_vec(),
+        signing_key: key,
+        alpn_protocols: ["h3"].to_vec(),
+        supported_groups: [group].to_vec(),
+        cert_compression: .None,
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .None,
+        quic_transport_params: .None,
+        now_ms: 0u64,
+    }
+    (c, s)
+}
+
+priv fn endpoint_ids() -> (
+    veil.quic.ConnectionId,
+    veil.quic.ConnectionId,
+    veil.quic.ConnectionId,
+) fails { veil.quic.Error } {
+    (
+        veil.quic.ConnectionId.from_slice(b"client01")?,
+        veil.quic.ConnectionId.from_slice(b"server02")?,
+        veil.quic.ConnectionId.from_slice(b"original")?,
+    )
+}
+
+priv fn endpoint_pair(
+    hybrid: bool,
+) -> (veil.quic.Connection, veil.quic.Connection) fails { veil.quic.Error } {
+    let (cfg, srv) = endpoint_configs(hybrid)?
+    let (cid, sid, orig) = endpoint_ids()?
+    let c = veil.quic.Connection.connect(
+        cfg,
+        veil.tls.ClientRandomMaterial.from_seed([13u8; 32]),
+        cid,
+        orig,
+        veil.quic.TransportParams.chrome(cid),
+        0u64,
+    )?
+    let s = veil.quic.Connection.accept(
+        srv,
+        veil.tls.ServerRandomMaterial.from_seed([14u8; 32]),
+        sid,
+        orig,
+        veil.quic.TransportParams.default_server(orig, sid),
+        false,
+        0u64,
+    )?
+    (c, s)
+}
+
+priv fn take_wire(mut c: veil.quic.Connection, now: u64) -> Vec<u8> fails { veil.quic.Error } {
+    let .Some(w) = c.poll_transmit(now)? else {
+        fail veil.quic.Error.InvalidState
+    }
+    w
+}
+
+priv fn exchange_pending(
+    mut c: veil.quic.Connection,
+    mut s: veil.quic.Connection,
+    now: u64,
+) fails { veil.quic.Error } {
+    for _ in 0u64..80u64 {
+        let a = c.poll_transmit(now)?
+        let b = s.poll_transmit(now)?
+        if a is .None && b is .None {
+            return
+        }
+        if a is .Some(w) {
+            let _ = s.on_datagram(w, now)?
+        }
+        if b is .Some(w) {
+            let _ = c.on_datagram(w, now)?
+        }
+    }
+    fail veil.quic.Error.InvalidState
+}
+
+test "unvalidated server stops PTO probes within three times received UDP bytes" {
+    let (c, s) = endpoint_pair(false)?
+    let first = take_wire(mut c, 0u64)?
+    assert first.len() == 1200u64
+    let _ = s.on_datagram(first, 0u64)?
+    let sent = 0u64
+    let now = 1u64
+    for _ in 0u64..20u64 {
+        while s.poll_transmit(now)? is .Some(w) {
+            sent += w.len()
+            assert sent <= 3u64 * first.len()
+        }
+        if s.is_amplification_blocked() {
+            break
+        }
+        let .Some(t) = s.next_timeout_ns() else {
+            fail veil.quic.Error.InvalidState
+        }
+        now = t
+        s.on_timeout(now)?
+    }
+    assert s.is_amplification_blocked()
+
+    let .Some(probe) = c.next_timeout_ns() else {
+        fail veil.quic.Error.InvalidState
+    }
+    c.on_timeout(probe)?
+    let _ = s.on_datagram(take_wire(mut c, now)?, now)?
+    assert !s.is_amplification_blocked()
+    assert take_wire(mut s, now)?.len() > 0u64
+}
+
+test "initial_and_handshake_reject_application_frames" {
+    let levels: Vec<veil.tls.EncryptionLevel> = [.Initial, .Handshake]
+    for level in levels.view_of() {
+        for tag in [8u8, 13u8, 29u8, 30u8] {
+            let rejected = try {
+                let _ = veil.quic.decode_frames([tag, 0u8], level)?
+                false
+            } catch {
+                veil.quic.Error.Transport { kind: .ProtocolViolation } => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+    let bad = try {
+        let _ = veil.quic.decode_frames([2u8, 1u8, 0u8, 1u8, 1u8, 0u8, 0u8], .Initial)?
+        false
+    } catch {
+        veil.quic.Error.Transport { kind: .FrameEncodingError } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "retry_integrity_binds_original_cid_header_and_token" {
+    // RFC 9001 Appendix A.4 includes nonzero unused Retry header bits.
+    let original = signet.encoding.hex_decode_alloc(
+        std.bytes.of_str("8394c8f03e515708").view_of(),
+    )?
+    let retry = signet.encoding.hex_decode_alloc(
+        std.bytes.of_str(
+            "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba",
+        ).view_of(),
+    )?
+    let (source, token_bytes) = veil.quic.verify_retry_packet(
+        veil.quic.ConnectionId.from_slice(original.view_of())?,
+        retry.view_of(),
+    )?
+    assert source.len == 8u8 && token_bytes.len() == 5u64 && token_bytes[0] == 116u8
+
+    let orig = veil.quic.ConnectionId.from_slice([11u8])?
+    let src = veil.quic.ConnectionId.from_slice([33u8])?
+    let wire = veil.quic.encode_retry_packet(
+        1u32,
+        orig,
+        veil.quic.ConnectionId.empty(),
+        src,
+        [44u8, 55u8],
+    )?
+    let (cid, token) = veil.quic.verify_retry_packet(orig, wire.view_of())?
+    assert cid == src && token.len() == 2u64 && token[0] == 44u8 && token[1] == 55u8
+
+    let last = wire.len() - 1u64
+    wire[last] ^= 128u8
+    let rejected = try {
+        let _ = veil.quic.verify_retry_packet(orig, wire.view_of())?
+        false
+    } catch {
+        veil.quic.Error.PacketDecryptFailed => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "retransmissions cannot change bytes already returned to a caller" {
+    let stream = veil.quic.Reassembler.new()
+    stream.push(0u64, b"AAAA", false)?
+    let (read, fin) = stream.read_available(4u64)
+    assert read.view_of().eq(b"AAAA") && !fin
+    assert (try stream.push(2u64, b"BBXX", false)) is .Err(.StreamOverlapConflict)
+}
+
+priv fn response(status: u16, headers: veil.http.Headers) -> veil.http.ResponseHead {
+    veil.http.ResponseHead {
+        status: status,
+        reason: "",
+        headers: headers.clone(),
+    }
+}
+
+test "client hint opt-in is scoped to one secure origin" {
+    let c = veil.browser.Context.chrome()
+    let url = veil.http.Url.parse("https://example.org/a")?
+    let h = veil.http.Headers.new()
+    let first = c.prepare_request(.Get, url, .Navigate, .User, h, .Multiplexed, 0i64)?.headers
+    assert first.contains("sec-ch-ua")
+        && !first.contains("sec-ch-ua-arch")
+        && !first.contains("sec-ch-ua-full-version-list")
+
+    let opt = veil.http.Headers.new()
+    opt.append("Accept-CH", "Sec-CH-UA-Arch, Sec-CH-UA-Full-Version-List")?
+    c.observe_response(url, .Navigate, response(200u16, opt), 1i64)
+
+    let next = c.prepare_request(.Get, url, .SameOriginFetch, .Script, h, .Multiplexed, 2i64)?.headers
+    assert next.get("sec-ch-ua-arch") == Option.Some("\"arm\"")
+        && next.contains("sec-ch-ua-full-version-list")
+    assert !next.contains("sec-ch-ua-platform-version")
+
+    let other = veil.http.Url.parse("https://example.org:8443/")?
+    let outside = c.prepare_request(
+        .Get,
+        other,
+        .CrossOriginFetch,
+        .Script,
+        h,
+        .Multiplexed,
+        2i64,
+    )?.headers
+    assert !outside.contains("sec-ch-ua-arch")
+        && !outside.contains("sec-ch-ua-full-version-list")
+
+    for p in [veil.browser.Profile.safari(), veil.browser.Profile.firefox()] {
+        let session = veil.browser.Context.new(p)
+        session.observe_response(url, .Navigate, response(200u16, opt), 1i64)
+        let r = session.prepare_request(
+            .Get,
+            url,
+            .Navigate,
+            .User,
+            h,
+            .Multiplexed,
+            2i64,
+        )?.headers
+        assert !r.contains("sec-ch-ua") && !r.contains("sec-ch-ua-arch")
+    }
+}
+
+test "referrer policies handle downgrade and last recognized token" {
+    let url = veil.http.Url.parse("https://example.org:8443/private?q=secret#frag")?
+    let target = veil.http.Url.parse("http://example.org/")?
+    assert veil.browser.ReferrerPolicy.parse_header(
+        "origin, strict-origin-when-cross-origin, unknown",
+    ) == Option.Some(veil.browser.ReferrerPolicy.StrictOriginWhenCrossOrigin)
+    assert veil.browser.compute_referer(.StrictOriginWhenCrossOrigin, url, target) == Option.None
+    assert veil.browser.compute_referer(.OriginWhenCrossOrigin, url, target)
+        == Option.Some("https://example.org:8443/")
+    assert veil.browser.compute_referer(.UnsafeUrl, url, target)
+        == Option.Some("https://example.org:8443/private?q=secret")
+}
+
+test "redirect rewrite removes credentials and request body headers" {
+    let c = veil.browser.Context.chrome()
+    let from = veil.http.Url.parse("https://a.org/form")?
+    let extra = veil.http.Headers.new()
+    extra.append("Authorization", "Bearer secret")?
+    extra.append("Cookie", "sid=secret")?
+    extra.append("Proxy-Authorization", "Basic secret")?
+    extra.append("content-type", "text/plain")?
+    extra.append("X-Id", "42")?
+
+    let location = veil.http.Headers.new()
+    location.append("location", "https://b.org/ok")?
+    let next = c.plan_redirect(.Post, from, extra, [1u8], response(302u16, location))?
+    let .Some((method, url, h, body)) = next else {
+        assert false
+        return
+    }
+    assert method == .Get && url.serialize() == "https://b.org/ok" && body.len() == 0u64
+    assert h.len() == 1u64 && h.get("x-id") == Option.Some("42")
+
+    location.set("location", "/ok")?
+    let kept = c.plan_redirect(.Post, from, extra, [1u8], response(307u16, location))?
+    let .Some((m, u, kept_headers, kept_body)) = kept else {
+        assert false
+        return
+    }
+    assert m == .Post && u.serialize() == "https://a.org/ok" && kept_body[0] == 1u8
+    assert kept_headers.get("authorization") == Option.Some("Bearer secret")
+}
+
+test "rfc6265bis_cookie_jar_host_prefix_samesite_and_domain_boundaries" {
+    let jar = veil.browser.CookieJar.new()
+    let https_app = veil.http.Url.parse("https://app.example.com/dashboard/settings")?
+    let http_app = veil.http.Url.parse("http://app.example.com/dashboard")?
+
+    // Valid __Host- cookie (Secure + Path=/ + no Domain)
+    assert jar.ingest_set_cookie(
+        https_app,
+        "__Host-sid=secret123; Secure; Path=/; HttpOnly; SameSite=Strict",
+        1000i64,
+    )
+    // Forged __Host- cookie with Domain attribute MUST be rejected.
+    assert !jar.ingest_set_cookie(
+        https_app,
+        "__Host-bad=1; Secure; Domain=example.com; Path=/",
+        1000i64,
+    )
+    // Forged __Host- cookie over plain HTTP MUST be rejected.
+    assert !jar.ingest_set_cookie(http_app, "__Host-bad2=1; Secure; Path=/", 1000i64)
+    assert !jar.ingest_set_cookie(https_app, "__Host-path=1; Secure; Path=/dashboard", 1000i64)
+    // Public-suffix / cross-domain Domain=evil.com MUST be rejected.
+    assert !jar.ingest_set_cookie(https_app, "leak=1; Domain=evil.com; Path=/", 1000i64)
+    assert !jar.ingest_set_cookie(https_app, "tld=1; Domain=com; Path=/", 1000i64)
+    // SameSite=None without Secure MUST be rejected (Chrome policy).
+    assert !jar.ingest_set_cookie(https_app, "trk=1; SameSite=None; Path=/", 1000i64)
+    // Valid parent-domain Lax cookie with Max-Age=60
+    assert jar.ingest_set_cookie(
+        https_app,
+        "theme=dark; Domain=example.com; Path=/; Max-Age=60; SameSite=Lax",
+        1000i64,
+    )
+
+    // Same-origin fetch sends both __Host-sid (Strict) and theme (Lax)
+    let same_orig = Option.Some(https_app.origin())
+    let hdr1 = jar.cookie_header_for(https_app, same_orig, .SameOriginFetch, 1010i64)
+    assert hdr1 == Option.Some("__Host-sid=secret123; theme=dark")
+
+    // Cross-site XHR omits both Strict and Lax cookies.
+    let attacker = veil.http.Url.parse("https://attacker.test/evil")?
+    let hdr_xsite_xhr = jar.cookie_header_for(
+        https_app,
+        Option.Some(attacker.origin()),
+        .CrossOriginFetch,
+        1010i64,
+    )
+    assert hdr_xsite_xhr == Option.None
+
+    // Cross-site top-level navigation sends Lax (`theme=dark`) but withholds Strict (`__Host-sid`).
+    let hdr_xsite_nav = jar.cookie_header_for(
+        https_app,
+        Option.Some(attacker.origin()),
+        .Navigate,
+        1010i64,
+    )
+    assert hdr_xsite_nav == Option.Some("theme=dark")
+
+    // After Max-Age expires (t = 1061), `theme` disappears.
+    let hdr_after_exp = jar.cookie_header_for(https_app, same_orig, .SameOriginFetch, 1061i64)
+    assert hdr_after_exp == Option.Some("__Host-sid=secret123")
+}
+
+test "H3 rejects HTTP/2-only frames and enforces unique critical streams and SETTINGS first" {
+    for tag in [2u8, 6u8, 8u8, 9u8] {
+        let control = veil.http.Http3Connection.new_server()
+        let frame = [tag, 0u8]
+        let _ = control.feed_stream(2u64, b"\x00\x04\x00", false)?
+        assert (try control.feed_stream(2u64, frame, false)) is .Err(.ProtocolError)
+        let req = veil.http.Http3Connection.new_server()
+        assert (try req.feed_stream(0u64, frame, false)) is .Err(.ProtocolError)
+    }
+    for tag in [0u8, 2u8, 3u8] {
+        let c = veil.http.Http3Connection.new_server()
+        let prefix = [tag]
+        let _ = c.feed_stream(2u64, prefix, false)?
+        assert (try c.feed_stream(6u64, prefix, false)) is .Err(.ProtocolError)
+    }
+    let c = veil.http.Http3Connection.new_server()
+    assert (try c.feed_stream(2u64, b"\x00\x21\x00", false)) is .Err(.ProtocolError)
+}
+
+test "body output limits apply to decoded bytes with either content coding" {
+    let original = b"small bounded fixture"
+    for encoding in [veil.http.ContentEncoding.Gzip, .Brotli] {
+        let wire = veil.http.compress_body(encoding, original)?
+        assert veil.http.decompress_body(encoding, wire, original.len())?.view_of().eq(original)
+        assert (try veil.http.decompress_body(encoding, wire, original.len() - 1u64))
+            is .Err(.DecompressionFailed)
+    }
+}
+
+test "headers reject line breaks without changing existing fields" {
+    let h = veil.http.Headers.new()
+    h.append("X-Test", "one")?
+    assert (try h.set("X-Test", "ok\r\nEvil: 1")) is .Err(.HeaderInjection)
+    assert h.get("X-Test") == .Some("one") && h.len() == 1u64
+}
+
+priv fn deliver_to_server(
+    mut c: veil.tls.ClientConnection,
+    mut s: veil.tls.ServerConnection,
+) fails { veil.tls.Error } {
+    let wire = c.take_network_tx()
+    let at = 0u64
+    while at < wire.len() {
+        let end = if wire.len() - at > 17u64 {
+            at + 17u64
+        } else {
+            wire.len()
+        }
+        s.feed_network(wire[at..end])?
+        at = end
+    }
+}
+
+priv fn deliver_to_client(
+    mut c: veil.tls.ClientConnection,
+    mut s: veil.tls.ServerConnection,
+) fails { veil.tls.Error } {
+    let wire = s.take_network_tx()
+    let at = 0u64
+    while at < wire.len() {
+        let end = if wire.len() - at > 17u64 {
+            at + 17u64
+        } else {
+            wire.len()
+        }
+        c.feed_network(wire[at..end])?
+        at = end
+    }
+}
+
+priv fn connected_pair(
+    cfg: veil.tls.ClientConfig,
+    srv: veil.tls.ServerConfig,
+    seed: u8,
+) -> (veil.tls.ClientConnection, veil.tls.ServerConnection) fails { veil.tls.Error } {
+    let c = veil.tls.ClientConnection.connect(
+        cfg,
+        veil.tls.ClientRandomMaterial.from_seed([seed; 32]),
+    )?
+    let s = veil.tls.ServerConnection.accept(
+        srv,
+        veil.tls.ServerRandomMaterial.from_seed([seed; 32]),
+    )
+    for _ in 0u64..3u64 {
+        deliver_to_server(mut c, mut s)?
+        deliver_to_client(mut c, mut s)?
+    }
+    if !c.is_handshake_complete() || !s.is_handshake_complete() {
+        fail veil.tls.Error.InvalidState
+    }
+    (c, s)
+}
+
+test "ChangeCipherSpec is not accepted after handshake completion" {
+    let (cfg, srv) = engine_configs(veil.tls.ClientHelloSpec.safari26_4(), .X25519, .Zlib)?
+    let (_, server) = connected_pair(cfg, srv, 51u8)?
+    assert (try server.feed_network([20u8, 3u8, 3u8, 0u8, 1u8, 2u8]))
+        is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+}
+
+test "H1 rejects conflicting lengths even when there are no following message bytes" {
+    for fields in [
+        "Content-Length: 1\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: chunked\r\nContent-Length: 1",
+        "Content-Length: 1\r\nContent-Length: 2",
+    ] {
+        let input = std.bytes.of_str("POST / HTTP/1.1\r\nHost: local\r\n${fields}\r\n\r\n")
+        assert (try veil.http.decode_h1_request(input, 256u64, 8u64))
+            is .Err(.SmugglingDetected)
+    }
+    assert (try veil.http.decode_h1_request(
+        b"GET /\r HTTP/1.1\r\nHost: local\r\n\r\n",
+        256u64,
+        8u64,
+    )) is .Err(.SmugglingDetected)
+}
+
+test "HPACK list size counts decoded fields, not wire bytes" {
+    let d = veil.http.HpackDecoder.new(4096u64)
+    assert d.decode_fields([0x82u8], 42u64)?.len() == 1u64
+    assert (try d.decode_fields([0x82u8], 41u64)) is .Err(.HeaderListTooLarge)
+}
+
+priv fn convey(
+    mut sender: veil.quic.Connection,
+    mut receiver: veil.quic.Connection,
+    mut target: veil.http.Http3Connection,
+    write: veil.http.H3StreamWrite,
+    now: u64,
+) -> Vec<veil.http.H3Event> fails { veil.quic.Error, veil.http.Error } {
+    sender.stream_send(write.stream_id, write.data, write.fin)?
+    exchange_pending(mut sender, mut receiver, now)?
+    let (received, fin) = receiver.stream_recv(write.stream_id, 8192u64)?
+    target.feed_stream(write.stream_id, received, fin)?
+}
+
+test "H3 exchanges a request and response and decodes a dynamic field over hybrid QUIC v1" {
+    let (cq, sq) = endpoint_pair(true)?
+    exchange_pending(mut cq, mut sq, 1u64)?
+    assert cq.is_established() && sq.is_established() && cq.negotiated_alpn() == .Some("h3")
+
+    let client = veil.http.Http3Connection.new_client(veil.http.H3FingerprintSpec.chrome())
+    client.queue_grease_uni_stream_if_allowed(cq.peer_max_streams_uni())?
+    let server = veil.http.Http3Connection.new_server()
+    for write in client.take_writes() {
+        assert cq.open_stream(false)? == write.stream_id
+        let _ = convey(mut cq, mut sq, mut server, write, 2u64)?
+    }
+    for write in server.take_writes() {
+        assert sq.open_stream(false)? == write.stream_id
+        let _ = convey(mut sq, mut cq, mut client, write, 3u64)?
+    }
+
+    let id = cq.open_stream(true)?
+    let head = veil.http.RequestHead {
+        method: .Post,
+        scheme: "https",
+        authority: "localhost",
+        path: "/upload",
+        headers: veil.http.Headers.new(),
+    }
+    client.open_request(id, head, b"payload")?
+    let requests = 0u64
+    for write in client.take_writes() {
+        for event in convey(mut cq, mut sq, mut server, write, 4u64)? {
+            if event is .RequestReceived { stream_id, head, body } {
+                assert stream_id == id
+                    && head.method == .Post
+                    && head.path == "/upload"
+                    && body.view_of().eq(b"payload")
+                requests += 1u64
+            }
+        }
+    }
+    assert requests == 1u64
+
+    let resp = veil.http.ResponseHead {
+        status: 201u16,
+        reason: "",
+        headers: veil.http.Headers.new(),
+    }
+    server.send_response(id, resp, b"stored")?
+    let responses = 0u64
+    for write in server.take_writes() {
+        for event in convey(mut sq, mut cq, mut client, write, 5u64)? {
+            if event is .ResponseReceived { stream_id, head, body } {
+                assert stream_id == id
+                    && head.status == 201u16
+                    && body.view_of().eq(b"stored")
+                responses += 1u64
+            }
+        }
+    }
+    assert responses == 1u64
+
+    // Set encoder capacity to 65536, then insert :authority=localhost.
+    let encoder = veil.http.H3StreamWrite {
+        stream_id: 6u64,
+        data: b"\x3f\xe1\xff\x03\xc0\x09localhost".to_vec(),
+        fin: false,
+    }
+    let _ = convey(mut cq, mut sq, mut server, encoder, 6u64)?
+    let next = cq.open_stream(true)?
+    let block = veil.http.H3StreamWrite {
+        stream_id: next,
+        data: b"\x01\x06\x02\x00\xd1\xd7\xc1\x80".to_vec(),
+        fin: true,
+    }
+    let events = convey(mut cq, mut sq, mut server, block, 7u64)?
+    assert events.len() == 1u64
+    let .RequestReceived { stream_id, head, .. } = events[0] else {
+        assert false
+        return
+    }
+    assert stream_id == next && head.authority == "localhost"
+}
+
+test "SHA1 signature algorithms cannot enter a Chrome trust store" {
+    let (der, _) = veil.pki.localhost_self_signed_ed25519([23u8; 32], 0i64)?
+    let cert = veil.pki.Cert.from_der(der)?
+    let outer = cert.tbs_der.clone()
+    let sha1_rsa = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05\x05\x00"
+    for b in sha1_rsa {
+        outer.push(b)
+    }
+    for b in b"\x03\x02\x00\x00" {
+        outer.push(b)
+    }
+    let envelope = signet.encoding.DerBuf.new()
+    envelope.write_sequence(outer)
+    let trust = veil.pki.TrustStore.new()
+    assert (try trust.add_der(envelope.into_bytes())) is .Err(.UnsupportedSignatureAlgorithm)
+    assert trust.len() == 0u64
+}
+
+test "TCP counts empty records and key updates until application progress" {
+    let (cfg, srv) = engine_configs(veil.tls.ClientHelloSpec.safari26_4(), .X25519, .Zlib)?
+    for mode in 0u64..2u64 {
+        let (c, s) = connected_pair(cfg, srv, 8u8)?
+        let empty: Vec<u8> = Vec.new()
+        for pass in 0u64..2u64 {
+            for _ in 0u64..32u64 {
+                if mode == 0u64 {
+                    c.write_app_data(empty)?
+                } else {
+                    c.send_key_update(false)?
+                }
+            }
+            deliver_to_server(mut c, mut s)?
+            if pass == 0u64 {
+                c.write_app_data([1u8])?
+                deliver_to_server(mut c, mut s)?
+            }
+        }
+        if mode == 0u64 {
+            c.write_app_data(empty)?
+        } else {
+            c.send_key_update(false)?
+        }
+        assert (try s.feed_network(c.take_network_tx())) is .Err(veil.tls.Error.FloodDetected)
+    }
+}
+
+test "a truncated binder cannot be parsed as a complete PSK offer" {
+    let ident = veil.tls.PskIdentity {
+        identity: b"ticket".to_vec(),
+        obfuscated_ticket_age: 0u32,
+    }
+    let wire = veil.tls.encode_offered_psks(
+        veil.tls.OfferedPsks {
+            identities: [ident].to_vec(),
+            binders: [Vec.filled(32u64, 5u8)].to_vec(),
+            binders_wire_len: 0u64,
+        },
+    )?
+    assert veil.tls.decode_offered_psks(wire)?.binders[0].len() == 32u64
+    assert (try veil.tls.decode_offered_psks(wire[0..(wire.len() - 1u64)]))
+        is .Err(veil.tls.Error.ProtocolAlert { alert: .DecodeError })
+}
+
+test "RFC 9849 ECH downgrade by non-ECH front server fails closed before application data" {
+    let public_name = "front.example"
+    let secret_name = "vault.example"
+
+    let ech_key = veil.tls.EchServerKey.default_x25519([0x61u8; 32], 19u8, public_name)?
+    let ech_list = veil.tls.encode_ech_config_list([ech_key.config.clone()])?
+
+    let (front_der, front_signing) = self_signed_p256_cert(public_name, 71u8)?
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(front_der)?
+
+    let client_cfg = veil.tls.ClientConfig {
+        spec: veil.tls.ClientHelloSpec.chrome157(),
+        server_name: .Some(secret_name),
+        alpn_override: .None,
+        roots: roots,
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_config_list: .Some(ech_list),
+        require_ech: true,
+    }
+    // MITM / non-ECH front server has a valid certificate for `front.example`
+    // but does NOT possess the ECH private key (`ech_keys` is empty).
+    let mitm_server_cfg = veil.tls.ServerConfig {
+        cert_chain: [front_der].to_vec(),
+        signing_key: front_signing,
+        alpn_protocols: ["h2"].to_vec(),
+        supported_groups: [veil.tls.NamedGroup.X25519MlKem768].to_vec(),
+        cert_compression: .Some(.Brotli),
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .None,
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_keys: Vec.new(),
+    }
+
+    let client = veil.tls.ClientConnection.connect(
+        client_cfg,
+        veil.tls.ClientRandomMaterial.from_seed([0x81u8; 32]),
+    )?
+    let mitm = veil.tls.ServerConnection.accept(
+        mitm_server_cfg,
+        veil.tls.ServerRandomMaterial.from_seed([0x82u8; 32]),
+    )
+
+    deliver_to_server(mut client, mut mitm)?
+    let server_flight = mitm.take_network_tx()
+    assert server_flight.len() > 0u64
+
+    let downgrade_result = try client.feed_network(server_flight)
+    assert downgrade_result is .Err(veil.tls.Error.EchRejected)
+    assert !client.is_handshake_complete()
+    assert !client.is_ech_accepted()
+    assert (try client.write_app_data(b"secret")) is .Err(_)
+}
+
+test "RFC 8879 Zstd certificate decompression rejects zip-bomb expansion and forged lengths" {
+    // 128 KiB of repeated bytes compresses to a tiny Zstd frame (~20 bytes).
+    let bomb_plain = Vec.filled(131072u64, 0x41u8)
+    let bomb_zstd = veil.pki.compress_certificate_body(.Zstd, bomb_plain)?
+    assert bomb_zstd.len() < 256u64
+
+    // Honest uncompressed_len above max_allowed must fail closed before decompression.
+    let over_limit = try veil.pki.decompress_certificate_body(
+        .Zstd,
+        bomb_zstd,
+        131072u32,
+        4096u64,
+    )
+    assert over_limit is .Err(.DecompressionLimitExceeded)
+
+    // Forged small uncompressed_len claiming 64 bytes for a 128 KiB Zstd payload
+    // must fail closed without unbounded expansion.
+    let forged_small = try veil.pki.decompress_certificate_body(
+        .Zstd,
+        bomb_zstd,
+        64u32,
+        4096u64,
+    )
+    assert forged_small is .Err(.DecompressionFailed)
+
+    // Forged larger uncompressed_len with default cap also fails closed.
+    let forged_default_cap = try veil.pki.decompress_certificate_body(
+        .Zstd,
+        bomb_zstd,
+        1024u32,
+        veil.pki.DEFAULT_MAX_CERT_UNCOMPRESSED,
+    )
+    assert forged_default_cap is .Err(.DecompressionFailed)
+
+    // Valid bounded Zstd certificate body round-trips cleanly.
+    let valid_plain = Vec.filled(256u64, 0x5au8)
+    let valid_zstd = veil.pki.compress_certificate_body(.Zstd, valid_plain)?
+    assert veil.pki.decompress_certificate_body(.Zstd, valid_zstd, 256u32, 4096u64)?
+        .eq(valid_plain)
+}

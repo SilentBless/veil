@@ -1,0 +1,479 @@
+namespace tests.tls
+
+priv fn is_grease_word(v: u16) -> bool {
+    for g in veil.tls.GREASE_VALUES {
+        if g == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn profile_hello(
+    spec: veil.tls.ClientHelloSpec,
+    seed: [u8; 32],
+    tp: Option<[u8]>,
+    psk: Option<veil.tls.OfferedPsks>,
+) -> veil.tls.ClientHelloMsg fails { veil.tls.Error } {
+    let shares = [
+        veil.tls.KeyShareEntry {
+            group: 29u16,
+            key_exchange: seed[0..32].to_vec(),
+        },
+    ]
+    veil.tls.build_client_hello_from_spec(
+        spec,
+        .Some("example.com"),
+        seed,
+        seed,
+        seed,
+        shares,
+        tp,
+        psk,
+    )?
+}
+
+test "client_hello body preserves wire fields" {
+    let body = b"\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x13\x01\x01\x00\x00\x00"
+    let msg = veil.tls.decode_client_hello(body)?
+    assert veil.tls.encode_client_hello(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_client_hello(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "server_hello body preserves wire fields" {
+    let body = b"\x03\x03\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x00\x13\x01\x00\x00\x00"
+    let msg = veil.tls.decode_server_hello(body)?
+    assert veil.tls.encode_server_hello(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_server_hello(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "encrypted_extensions body preserves wire fields" {
+    let body = b"\x00\x06\x00\x1c\x00\x02\x40\x01"
+    let msg = veil.tls.decode_encrypted_extensions(body)?
+    assert veil.tls.encode_encrypted_extensions(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_encrypted_extensions(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "certificate body preserves wire fields" {
+    let body = b"\x01\x23\x00\x00\x07\x00\x00\x02\x30\x00\x00\x00"
+    let msg = veil.tls.decode_certificate(body)?
+    assert veil.tls.encode_certificate(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_certificate(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "compressed_certificate body preserves wire fields" {
+    let body = b"\x00\x02\x00\x01\x23\x00\x00\x02\xab\xcd"
+    let msg = veil.tls.decode_compressed_certificate(body)?
+    assert veil.tls.encode_compressed_certificate(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_compressed_certificate(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "certificate_request body preserves wire fields" {
+    let body = b"\x01\x23\x00\x00"
+    let msg = veil.tls.decode_certificate_request(body)?
+    assert veil.tls.encode_certificate_request(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_certificate_request(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "certificate_verify body preserves wire fields" {
+    let body = b"\x04\x03\x00\x02\x01\x02"
+    let msg = veil.tls.decode_certificate_verify(body)?
+    assert veil.tls.encode_certificate_verify(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_certificate_verify(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "finished body preserves wire fields" {
+    let body = b"\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde\xde"
+    let msg = veil.tls.decode_finished(body)?
+    assert veil.tls.encode_finished(msg)?.view_of().eq(body)
+}
+
+test "new_session_ticket body preserves wire fields" {
+    let body = b"\x00\x00\x00\x3c\x01\x23\x45\x67\x01\x01\x00\x02\x44\x55\x00\x00"
+    let msg = veil.tls.decode_new_session_ticket(body)?
+    assert veil.tls.encode_new_session_ticket(msg)?.view_of().eq(body)
+    assert (try veil.tls.decode_new_session_ticket(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "key_update body preserves wire fields" {
+    let body = b"\x01"
+    let msg = veil.tls.decode_key_update(body)?
+    assert veil.tls.encode_key_update(msg).view_of().eq(body)
+    assert (try veil.tls.decode_key_update(body[0..(body.len() - 1u64)])) is .Err(_)
+}
+
+test "server_name extension wire roundtrip" {
+    let data = b"\x00\x06\x00\x00\x03\x61\x62\x63"
+    assert veil.tls.encode_server_name(veil.tls.decode_server_name(data)?)?.view_of().eq(data)
+}
+
+test "alpn extension wire roundtrip" {
+    let data = b"\x00\x03\x02\x68\x32"
+    assert veil.tls.encode_alpn(veil.tls.decode_alpn(data)?)?.view_of().eq(data)
+}
+
+test "alps extension wire roundtrip" {
+    let data = b"\x00\x03\x02\x68\x32"
+    assert veil.tls.encode_alps(veil.tls.decode_alps(data)?)?.view_of().eq(data)
+}
+
+test "supported_versions_client extension wire roundtrip" {
+    let data = b"\x04\x03\x04\x03\x03"
+    assert veil.tls.encode_supported_versions_client(
+        veil.tls.decode_supported_versions_client(data)?,
+    )?.view_of().eq(data)
+}
+
+test "supported_version_server extension wire roundtrip" {
+    let data = b"\x03\x04"
+    assert veil.tls.encode_supported_version_server(
+        veil.tls.decode_supported_version_server(data)?,
+    )?.view_of().eq(data)
+}
+
+test "key_share_hrr extension wire roundtrip" {
+    let data = b"\x00\x1d"
+    assert veil.tls.encode_key_share_hrr(veil.tls.decode_key_share_hrr(data)?)?.view_of().eq(data)
+}
+
+test "selected_identity extension wire roundtrip" {
+    let data = b"\x00\x01"
+    assert veil.tls.encode_selected_identity(
+        veil.tls.decode_selected_identity(data)?,
+    )?.view_of().eq(data)
+}
+
+test "supported_groups extension wire roundtrip" {
+    let data = b"\x00\x04\x00\x1d\x00\x17"
+    assert veil.tls.encode_supported_groups(
+        veil.tls.decode_supported_groups(data)?,
+    )?.view_of().eq(data)
+}
+
+test "signature_algorithms extension wire roundtrip" {
+    let data = b"\x00\x02\x04\x03"
+    assert veil.tls.encode_signature_algorithms(
+        veil.tls.decode_signature_algorithms(data)?,
+    )?.view_of().eq(data)
+}
+
+test "signature_algorithms_cert extension wire roundtrip" {
+    let data = b"\x00\x02\x04\x03"
+    assert veil.tls.encode_signature_algorithms_cert(
+        veil.tls.decode_signature_algorithms_cert(data)?,
+    )?.view_of().eq(data)
+}
+
+test "delegated_credentials extension wire roundtrip" {
+    let data = b"\x00\x02\x04\x03"
+    assert veil.tls.encode_delegated_credentials(
+        veil.tls.decode_delegated_credentials(data)?,
+    )?.view_of().eq(data)
+}
+
+test "compress_certificate extension wire roundtrip" {
+    let data = b"\x04\x00\x01\x00\x02"
+    assert veil.tls.encode_compress_certificate(
+        veil.tls.decode_compress_certificate(data)?,
+    )?.view_of().eq(data)
+}
+
+test "key_share_client extension wire roundtrip" {
+    let data = b"\x00\x06\x00\x1d\x00\x02\xaa\xbb"
+    assert veil.tls.encode_key_share_client(
+        veil.tls.decode_key_share_client(data)?,
+    )?.view_of().eq(data)
+}
+
+test "key_share_server extension wire roundtrip" {
+    let data = b"\x00\x1d\x00\x02\xaa\xbb"
+    assert veil.tls.encode_key_share_server(
+        veil.tls.decode_key_share_server(data)?,
+    )?.view_of().eq(data)
+}
+
+test "psk_key_exchange_modes extension wire roundtrip" {
+    let data = b"\x01\x01"
+    assert veil.tls.encode_psk_key_exchange_modes(
+        veil.tls.decode_psk_key_exchange_modes(data)?,
+    )?.view_of().eq(data)
+}
+
+test "ec_point_formats extension wire roundtrip" {
+    let data = b"\x01\x00"
+    assert veil.tls.encode_ec_point_formats(
+        veil.tls.decode_ec_point_formats(data)?,
+    )?.view_of().eq(data)
+}
+
+test "record_size_limit extension wire roundtrip" {
+    let data = b"\x40\x01"
+    assert veil.tls.encode_record_size_limit(
+        veil.tls.decode_record_size_limit(data)?,
+    )?.view_of().eq(data)
+}
+
+test "cookie extension wire roundtrip" {
+    let data = b"\x00\x02\xab\xcd"
+    assert veil.tls.encode_cookie(veil.tls.decode_cookie(data)?)?.view_of().eq(data)
+}
+
+test "offered_psks extension wire roundtrip" {
+    let data = b"\x00\x07\x00\x01\x01\xaa\xbb\xcc\xdd\x00\x21\x20\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+    assert veil.tls.encode_offered_psks(veil.tls.decode_offered_psks(data)?)?.view_of().eq(data)
+}
+
+test "padding extension wire roundtrip" {
+    let data = b"\x00\x00\x00"
+    assert veil.tls.encode_padding(veil.tls.decode_padding(data)?)?.view_of().eq(data)
+}
+
+test "OCSP request preserves responder IDs and request extensions" {
+    let data = b"\x01\x00\x03\x00\x01A\x00\x02BC"
+    let (ids, extensions) = veil.tls.decode_status_request(data)?
+    assert veil.tls.encode_status_request(ids, extensions)?.view_of().eq(data)
+}
+
+test "Opaque extension payloads preserve all octets" {
+    let data = b"\x00\xff\x80"
+    let outer = b"\x00\x00\x01\x00\x01\x34\x00\x02AB\x00\x03\x00\xff\x80"
+    assert veil.tls.encode_outer_ech(veil.tls.decode_outer_ech(outer)?)?.view_of().eq(outer)
+    assert veil.tls.decode_quic_transport_params(
+        veil.tls.encode_quic_transport_params(data),
+    ).eq(data)
+}
+
+test "Reject duplicate extensions and invalid update values" {
+    let dup = try veil.tls.decode_encrypted_extensions(
+        b"\x00\x08\x00\x05\x00\x00\x00\x05\x00\x00",
+    )
+    assert dup is .Err(.ProtocolAlert { alert: .IllegalParameter })
+    let bad_ku = try veil.tls.decode_key_update(b"\x02")
+    assert bad_ku is .Err(.ProtocolAlert { alert: .IllegalParameter })
+}
+
+test "Handshake frame accepts concatenation and reports partial data" {
+    let data = b"\x18\x00\x00\x01\x01\x05\x00\x00\x00"
+    for n in 0u64..5u64 {
+        assert (try veil.tls.parse_handshake_frame(data[0..n])) is .Err(.NeedMore)
+    }
+    let h = veil.tls.parse_handshake_frame(data)?
+    assert h.total_len == 5u64
+    assert h.body_offset == 4u64
+    assert h.body_len == 1u64
+    assert h.msg_type == veil.tls.HS_KEY_UPDATE
+}
+
+test "Downgrade markers only match the final eight bytes" {
+    let r = [0u8; 32]
+    let sentinels = [
+        veil.tls.DOWNGRADE_TLS12_SENTINEL,
+        veil.tls.DOWNGRADE_TLS11_SENTINEL,
+    ]
+    for suffix in sentinels {
+        for i in 0u64..8u64 {
+            r[24u64 + i] = suffix[i]
+        }
+        assert veil.tls.has_downgrade_sentinel(r)
+        r[24] = 0u8
+        assert !veil.tls.has_downgrade_sentinel(r)
+    }
+    let sh = veil.tls.ServerHelloMsg {
+        legacy_version: veil.tls.LEGACY_TLS12_VERSION,
+        random: veil.tls.HELLO_RETRY_REQUEST_RANDOM,
+        legacy_session_id_echo: Vec.new(),
+        cipher_suite: 0x1301u16,
+        legacy_compression_method: 0u8,
+        extensions: Vec.new(),
+    }
+    assert sh.is_hello_retry_request()
+}
+
+test "Browser profiles preserve offered preferences and filter GREASE across all 9 wreq-util presets" {
+    let seed = [0x9au8; 32]
+    let profiles = [
+        veil.tls.ClientHelloSpec.chrome151(),
+        veil.tls.ClientHelloSpec.chrome154(),
+        veil.tls.ClientHelloSpec.chrome157(),
+        veil.tls.ClientHelloSpec.firefox154(),
+        veil.tls.ClientHelloSpec.firefox155(),
+        veil.tls.ClientHelloSpec.firefox162(),
+        veil.tls.ClientHelloSpec.safari26_4(),
+        veil.tls.ClientHelloSpec.safari26(),
+        veil.tls.ClientHelloSpec.safari27_3(),
+    ]
+    for spec in profiles {
+        let ch = profile_hello(spec, seed, .None, .None)?
+        let encoded = veil.tls.encode_client_hello(ch)?
+        let obs = veil.tls.observe_client_hello(veil.tls.decode_client_hello(encoded)?, false)?
+        assert obs.sni is .Some("example.com")
+        assert obs.saw_grease == spec.send_grease
+        assert obs.saw_grease_sigalgs == (spec.send_grease && spec.grease_sigalgs)
+        let rebuilt = obs.to_spec()
+        assert rebuilt.cipher_suites.view_of().eq(spec.cipher_suites)
+        assert rebuilt.supported_groups.view_of().eq(spec.supported_groups)
+        assert rebuilt.signature_algorithms.view_of().eq(spec.signature_algorithms)
+        let before = veil.tls.ja4_string(obs, false)
+        assert before.starts_with("t13d")
+        assert veil.tls.ja4_string(obs, true).starts_with("q13d")
+        let ja3 = veil.tls.ja3_raw_string(obs)
+        obs.cipher_suites.push(0xfafau16)
+        obs.extensions.push(0x0a0au16)
+        obs.supported_groups.push(0x4a4au16)
+        assert veil.tls.ja3_raw_string(obs) == ja3
+        assert veil.tls.ja4_string(obs, false) == before
+    }
+}
+
+test "FoxIO canonical JA4 and original order JA3" {
+    let ch = profile_hello(veil.tls.ClientHelloSpec.chrome151(), [0u8; 32], .None, .None)?
+    let obs = veil.tls.observe_client_hello(ch, false)?
+    obs.signature_algorithms = [
+        0x0403u16, 0x0804u16, 0x0401u16, 0x0503u16,
+        0x0805u16, 0x0501u16, 0x0806u16, 0x0601u16,
+    ].to_vec()
+    obs.extensions = [
+        0x001bu16, 0u16, 0x0033u16, 0x0010u16,
+        0x4469u16, 0x0017u16, 0x002du16, 0x000du16,
+        0x0005u16, 0x0023u16, 0x0012u16, 0x002bu16,
+        0xff01u16, 0x000bu16, 0x000au16, 0x0015u16,
+    ].to_vec()
+    assert veil.tls.ja4_string(obs, false) == "t13d1516h2_8daaf6152771_e5627efa2ab1"
+    assert veil.tls.ja3_raw_string(obs)
+        == "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,27-0-51-16-17513-23-45-13-5-35-18-43-65281-11-10-21,4588-29-23-24,0"
+}
+
+test "Padding is computed over the TCP handshake and QUIC strips TLS 1.2 suites and extensions" {
+    let seed = [0u8; 32]
+    let spec = veil.tls.ClientHelloSpec.safari26_4()
+    let ch = profile_hello(spec, seed, .None, .None)?
+    assert veil.tls.encode_client_hello(ch)?.len() + 4u64 == 512u64
+
+    let quic = profile_hello(veil.tls.ClientHelloSpec.chrome157(), seed, .Some(b"abc"), .None)?
+    let obs = veil.tls.observe_client_hello(quic, true)?
+    assert obs.has_quic_tp
+    assert veil.tls.without_grease(obs.cipher_suites).len() == 3u64
+    for id in obs.extensions {
+        assert id != veil.tls.EXT_PADDING
+        assert id != veil.tls.EXT_SESSION_TICKET
+        assert id != veil.tls.EXT_EXTENDED_MASTER_SECRET
+        assert id != veil.tls.EXT_RENEGOTIATION_INFO
+        assert id != veil.tls.EXT_EC_POINT_FORMATS
+    }
+    assert veil.tls.ja4_string(obs, true).starts_with("q13d03")
+    assert quic.legacy_session_id.len() == 0u64
+}
+
+test "Shuffling keeps GREASE first and binders last without changing hashed prefix" {
+    let id = veil.tls.PskIdentity {
+        identity: b"ticket".to_vec(),
+        obfuscated_ticket_age: 0x12345678u32,
+    }
+    let tag = [0xffu8; 32]
+    let psk = veil.tls.OfferedPsks {
+        identities: [id].to_vec(),
+        binders: [tag[0..32].to_vec()].to_vec(),
+        binders_wire_len: 0u64,
+    }
+    let order: Vec<u16> = Vec.new()
+    for iter in 0u8..2u8 {
+        let seed = [iter; 32]
+        let ch = profile_hello(
+            veil.tls.ClientHelloSpec.chrome157(),
+            seed,
+            .None,
+            .Some(psk.clone()),
+        )?
+        let last = ch.extensions.len() - 1u64
+        assert is_grease_word(ch.extensions[0].ext_type)
+        assert ch.extensions[last].ext_type == veil.tls.EXT_PRE_SHARED_KEY
+
+        let obs = veil.tls.observe_client_hello(ch, false)?
+        if iter == 0u8 {
+            order = veil.tls.without_grease(obs.extensions)
+        } else {
+            assert !order.view_of().eq(veil.tls.without_grease(obs.extensions))
+        }
+
+        let (frame, prefix) = veil.tls.encode_client_hello_with_psk_placeholder(ch)?
+        assert frame.len() - prefix == 35u64
+        let before = frame[0..prefix].to_vec()
+        assert frame[prefix + 3u64] == 0u8
+        let n = frame.len()
+        veil.tls.patch_client_hello_psk_binders(mut frame[0..n], psk.binders)?
+        assert frame[0..prefix].eq(before)
+        assert frame[(prefix + 3u64)..n].eq(tag)
+
+        ch.extensions.push(veil.tls.RawExtension {
+            ext_type: veil.tls.EXT_COOKIE,
+            data: Vec.new(),
+        })
+        assert (try veil.tls.encode_client_hello(ch))
+            is .Err(.ProtocolAlert { alert: .IllegalParameter })
+    }
+}
+
+test "PSK patch rejects mismatched lengths before changing any binder" {
+    let ids = [
+        veil.tls.PskIdentity {
+            identity: b"one".to_vec(),
+            obfuscated_ticket_age: 0u32,
+        },
+        veil.tls.PskIdentity {
+            identity: b"two".to_vec(),
+            obfuscated_ticket_age: 42u32,
+        },
+    ]
+    let tag = [17u8; 32]
+    let p = veil.tls.OfferedPsks {
+        identities: ids.to_vec(),
+        binders: [tag[0..32].to_vec(), tag[0..32].to_vec()].to_vec(),
+        binders_wire_len: 0u64,
+    }
+    let ch = profile_hello(
+        veil.tls.ClientHelloSpec.chrome157(),
+        tag,
+        .None,
+        .Some(p.clone()),
+    )?
+    let (frame, prefix) = veil.tls.encode_client_hello_with_psk_placeholder(ch)?
+    assert frame.len() - prefix == 68u64
+    let n = frame.len()
+    let before = frame.clone()
+    let bad = [tag[0..32].to_vec(), tag[0..31].to_vec()]
+    let patched = try veil.tls.patch_client_hello_psk_binders(mut frame[0..n], bad)
+    assert patched is .Err(.ProtocolAlert { alert: .IllegalParameter })
+    assert frame.view_of().eq(before)
+}
+
+test "Nested vector overruns do not consume following fields" {
+    assert (try veil.tls.decode_supported_groups(b"\x00\x03\x00\x1d\x00")) is .Err(_)
+    assert (try veil.tls.decode_supported_groups(b"\x00\x02\x00\x1d\x00")) is .Err(_)
+    assert (try veil.tls.decode_cookie(b"\x00\x00")) is .Err(_)
+    assert (try veil.tls.decode_record_size_limit(b"\x00\x3f")) is .Err(_)
+    assert (try veil.tls.decode_padding(b"\x00\x01")) is .Err(_)
+    assert (try veil.tls.decode_offered_psks(
+        b"\x00\x07\x00\x01x\x00\x00\x00\x00\x00\x02\x01x",
+    )) is .Err(_)
+}
+
+test "Safari 26.4 raw fingerprint matches captured browser order" {
+    let ch = profile_hello(veil.tls.ClientHelloSpec.safari26_4(), [0u8; 32], .None, .None)?
+    let obs = veil.tls.observe_client_hello(ch, false)?
+    assert veil.tls.ja3_raw_string(obs)
+        == "771,4865-4866-4867-49196-49195-52393-49200-49199-52392-49162-49161-49172-49171-157-156-53-47-49160-49170-10,0-23-65281-10-11-16-5-13-18-51-45-43-27-21,29-23-24-25,0"
+}
+
+test "Binary ALPN values retain their byte fingerprint" {
+    let ch = profile_hello(veil.tls.ClientHelloSpec.chrome157(), [0u8; 32], .None, .None)?
+    for i in 0u64..ch.extensions.len() {
+        if ch.extensions[i].ext_type == veil.tls.EXT_ALPN {
+            ch.extensions[i].data = b"\x00\x03\x02\xab\xcd".to_vec()
+        }
+    }
+    let obs = veil.tls.observe_client_hello(ch, false)?
+    assert veil.tls.ja4_string(obs, false).contains("ad_")
+    let copy = profile_hello(obs.to_spec(), [0u8; 32], .None, .None)?
+    assert veil.tls.ja4_string(veil.tls.observe_client_hello(copy, false)?, false)
+        == veil.tls.ja4_string(obs, false)
+}

@@ -1,0 +1,587 @@
+namespace veil.http
+
+priv const ASCII_HTAB: u8 = 9u8
+priv const ASCII_LF: u8 = 10u8
+priv const ASCII_CR: u8 = 13u8
+priv const ASCII_SP: u8 = 32u8
+priv const ASCII_HASH: u8 = 35u8
+priv const ASCII_COMMA: u8 = 44u8
+priv const ASCII_SLASH: u8 = 47u8
+priv const ASCII_ZERO: u8 = 48u8
+priv const ASCII_NINE: u8 = 57u8
+priv const ASCII_COLON: u8 = 58u8
+priv const ASCII_DEL: u8 = 127u8
+
+pub struct DecodedH1Request {
+    pub head: RequestHead
+    pub body: Vec<u8>
+    pub consumed: u64
+    pub keep_alive: bool
+}
+
+pub struct DecodedH1Response {
+    pub head: ResponseHead
+    pub body: Vec<u8>
+    pub consumed: u64
+    pub keep_alive: bool
+}
+
+priv fn h1_text(raw: [u8]) -> str fails { Error } {
+    try {
+        std.bytes.to_str(raw)?.clone()
+    } catch {
+        _ => fail Error.MalformedHeader,
+    }
+}
+
+priv fn h1_line(src: [u8], mut at: u64, limit: u64) -> [u8] from { src } fails { Error } {
+    let start = at
+    while at < src.len() && at < limit {
+        let b = src[at]
+        at += 1u64
+        if b == ASCII_CR {
+            if at >= limit {
+                fail Error.HeaderListTooLarge
+            }
+            if at == src.len() {
+                fail Error.NeedMore
+            }
+            if src[at] != ASCII_LF {
+                fail Error.SmugglingDetected
+            }
+            at += 1u64
+            return src[start..(at - 2u64)]
+        }
+        if b == ASCII_LF {
+            fail Error.SmugglingDetected
+        }
+        if (b < ASCII_SP && b != ASCII_HTAB) || b == ASCII_DEL {
+            fail Error.HeaderInjection
+        }
+    }
+    if at >= limit {
+        fail Error.HeaderListTooLarge
+    }
+    fail Error.NeedMore
+}
+
+priv fn h1_trim(b: [u8]) -> [u8] from { b } {
+    let a = 0u64
+    let z = b.len()
+    while a < z && (b[a] == ASCII_SP || b[a] == ASCII_HTAB) {
+        a += 1u64
+    }
+    while z > a && (b[z - 1u64] == ASCII_SP || b[z - 1u64] == ASCII_HTAB) {
+        z -= 1u64
+    }
+    b[a..z]
+}
+
+priv fn h1_find(b: [u8], start: u64, ch: u8) -> u64 {
+    for i in start..b.len() {
+        if b[i] == ch {
+            return i
+        }
+    }
+    b.len()
+}
+
+priv fn h1_headers(src: [u8], mut at: u64, limit: u64) -> Headers fails { Error } {
+    let h = Headers.new()
+    loop {
+        let line = h1_line(src, mut at, limit)?
+        if line.len() == 0u64 {
+            break
+        }
+        let k = h1_find(line, 0u64, ASCII_COLON)
+        if k == line.len() {
+            fail Error.MalformedHeader
+        }
+        h.append(h1_text(line[0..k])?, h1_text(h1_trim(line[(k + 1u64)..line.len()]))?)?
+    }
+    move h
+}
+
+priv fn h1_decimal(s: [u8]) -> u64 fails { Error } {
+    if s.len() == 0u64 {
+        fail Error.SmugglingDetected
+    }
+    let n = 0u64
+    for i in 0u64..s.len() {
+        if s[i] < ASCII_ZERO || s[i] > ASCII_NINE {
+            fail Error.SmugglingDetected
+        }
+        let digit = (s[i] - ASCII_ZERO).to_u64()
+        if n > (std.u64.MAX - digit) / 10u64 {
+            fail Error.SmugglingDetected
+        }
+        n = n * 10u64 + digit
+    }
+    n
+}
+
+@derive(Copy)
+priv struct H1Framing {
+    length: Option<u64>
+    chunked: bool
+    persistent: bool
+}
+
+priv fn h1_framing(h: Headers) -> H1Framing fails { Error } {
+    let f = H1Framing {
+        length: .None,
+        chunked: false,
+        persistent: true,
+    }
+    for i in 0u64..h.len() {
+        let field = h.items[i]
+        validate_header_name_str(field.name)?
+        validate_header_value_str(field.value)?
+        let cl = ascii_eq_ignore_case_str(field.name, "content-length")
+        let te = ascii_eq_ignore_case_str(field.name, "transfer-encoding")
+        if !cl && !te && !ascii_eq_ignore_case_str(field.name, "connection") {
+            continue
+        }
+        let raw = std.bytes.of_str(field.value)
+        let b = raw.view_of()
+        let a = 0u64
+        loop {
+            let z = h1_find(b, a, ASCII_COMMA)
+            let token = h1_trim(b[a..z])
+            if cl {
+                let n = h1_decimal(token)?
+                match f.length {
+                    .Some(old) => {
+                        if old != n {
+                            fail Error.SmugglingDetected
+                        }
+                    },
+                    .None => {},
+                }
+                f.length = .Some(n)
+            } else if te {
+                if f.chunked || !ascii_slice_eq_ignore_case_str(token, "chunked") {
+                    fail Error.SmugglingDetected
+                }
+                f.chunked = true
+            } else if ascii_slice_eq_ignore_case_str(token, "close") {
+                f.persistent = false
+            }
+            if z == b.len() {
+                break
+            }
+            a = z + 1u64
+        }
+    }
+    if f.chunked {
+        match f.length {
+            .Some(_) => fail Error.SmugglingDetected,
+            .None => {},
+        }
+    }
+    move f
+}
+
+priv fn h1_target(method: Method, path: str) -> () fails { Error } {
+    if path.len() == 0u64 {
+        fail Error.MalformedRequestLine
+    }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b <= ASCII_SP || b == ASCII_DEL {
+            fail Error.HeaderInjection
+        }
+        if b == ASCII_HASH {
+            fail Error.MalformedRequestLine
+        }
+    }
+    if path == "*" {
+        if method != .Options {
+            fail Error.MalformedRequestLine
+        }
+        return
+    }
+    if method == .Connect {
+        h1_authority(path)?
+        let colon = path.len()
+        for i in 0u64..path.len() {
+            if path.byte(i) == ASCII_COLON {
+                colon = i
+            }
+        }
+        if colon == path.len() || colon + 1u64 == path.len() {
+            fail Error.MalformedRequestLine
+        }
+        for i in (colon + 1u64)..path.len() {
+            if path.byte(i) < ASCII_ZERO || path.byte(i) > ASCII_NINE {
+                fail Error.MalformedRequestLine
+            }
+        }
+        return
+    }
+    if path.byte(0) != ASCII_SLASH {
+        let url = Url.parse(path)?
+        if url.host.len() == 0u64 {
+            fail Error.MalformedRequestLine
+        }
+    }
+}
+
+priv fn h1_authority(s: str) -> () fails { Error } {
+    validate_header_value_str(s)?
+    if s.len() == 0u64 {
+        fail Error.MalformedHeader
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 47u8 || b == 63u8 || b == 35u8 || b == 44u8 || b == 64u8 {
+            fail Error.MalformedHeader
+        }
+    }
+    let url = Url.parse("http://${s}/")?
+    if url.host.len() == 0u64 {
+        fail Error.MalformedHeader
+    }
+}
+
+priv fn h1_put(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn h1_hex_size(n: u64, mut out: Vec<u8>) {
+    let shift = 60u64
+    while shift > 0u64 && (n >> shift) == 0u64 {
+        shift -= 4u64
+    }
+    loop {
+        out.push("0123456789abcdef".byte((n >> shift) & 15u64))
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+}
+
+priv fn h1_write(start: str, h: Headers, host: str, body: [u8], no_body: bool, response: bool, mut out: Vec<u8>) -> () fails { Error } {
+    let f = h1_framing(h)?
+    if no_body && body.len() > 0u64 {
+        fail Error.ProtocolError
+    }
+    let framed = f.chunked
+    match f.length {
+        .Some(n) => {
+            if !no_body && n != body.len() {
+                fail Error.SmugglingDetected
+            }
+            framed = true
+        },
+        .None => {},
+    }
+    h1_put(mut out, start)
+    h1_put(mut out, "\r\n")
+    for i in 0u64..h.len() {
+        h1_put(mut out, h.items[i].name)
+        h1_put(mut out, ": ")
+        h1_put(mut out, h.items[i].value)
+        h1_put(mut out, "\r\n")
+    }
+    if host != "" {
+        h1_put(mut out, "Host: ${host}\r\n")
+    }
+    if !framed && !no_body && (response || body.len() > 0u64) {
+        h1_put(mut out, "Content-Length: ${body.len()}\r\n")
+    }
+    h1_put(mut out, "\r\n")
+    if no_body {
+        return
+    }
+    if f.chunked && body.len() > 0u64 {
+        h1_hex_size(body.len(), mut out)
+        h1_put(mut out, "\r\n")
+    }
+    for i in 0u64..body.len() {
+        out.push(body[i])
+    }
+    if f.chunked {
+        if body.len() > 0u64 {
+            h1_put(mut out, "\r\n")
+        }
+        h1_put(mut out, "0\r\n\r\n")
+    }
+}
+
+pub fn encode_h1_request(req: RequestHead, body: [u8], mut out: Vec<u8>) -> () fails { Error } {
+    h1_target(req.method, req.path)?
+    let hosts = req.headers.get_all("host")
+    let host = ""
+    if hosts.len() > 1u64 {
+        fail Error.SmugglingDetected
+    }
+    if hosts.len() == 0u64 {
+        h1_authority(req.authority)?
+        host = req.authority.clone()
+    } else {
+        h1_authority(hosts[0])?
+    }
+    h1_write("${req.method.as_str()} ${req.path} HTTP/1.1", req.headers, host, body, false, false, mut out)?
+}
+
+priv fn h1_bodyless(status: u16) -> bool {
+    status < 200u16 || status == 204u16 || status == 304u16
+}
+
+pub fn encode_h1_response(resp: ResponseHead, body: [u8], mut out: Vec<u8>) -> () fails { Error } {
+    encode_h1_response_for_method(resp, .Get, body, mut out)?
+}
+
+/// HEAD and successful CONNECT have no message body, independently of status framing.
+pub fn encode_h1_response_for_method(resp: ResponseHead, method: Method, body: [u8], mut out: Vec<u8>) -> () fails { Error } {
+    if resp.status < 100u16 || resp.status > 599u16 {
+        fail Error.MalformedStatusLine
+    }
+    validate_header_value_str(resp.reason)?
+    let tunnel = method == .Connect && resp.status / 100u16 == 2u16
+    if (resp.status < 200u16 || resp.status == 204u16 || tunnel) && (resp.headers.contains("transfer-encoding") || resp.headers.contains("content-length")) {
+        fail Error.ProtocolError
+    }
+    h1_write("HTTP/1.1 ${resp.status} ${resp.reason}", resp.headers, "", body, method == .Head || tunnel || h1_bodyless(resp.status), true, mut out)?
+}
+
+priv fn h1_chunk_size(line: [u8]) -> u64 fails { Error } {
+    let stop = h1_find(line, 0u64, 59u8)
+    let n = 0u64
+    let size = h1_trim(line[0..stop])
+    if size.len() == 0u64 || line[0] != size[0] {
+        fail Error.InvalidChunk
+    }
+    for i in 0u64..size.len() {
+        let c = ascii_lower_byte(size[i])
+        let digit = if c >= 48u8 && c <= 57u8 {
+            c - 48u8
+        } else if c >= 97u8 && c <= 102u8 {
+            c - 87u8
+        } else {
+            fail Error.InvalidChunk
+        }
+        if n > (std.u64.MAX >> 4) {
+            fail Error.InvalidChunk
+        }
+        n = (n << 4) | digit.to_u64()
+    }
+    let i = stop
+    while i < line.len() {
+        if line[i] != 59u8 {
+            fail Error.InvalidChunk
+        }
+        i += 1u64
+        while i < line.len() && (line[i] == 32u8 || line[i] == 9u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < line.len() && is_tchar(line[i]) {
+            i += 1u64
+        }
+        if i == start {
+            fail Error.InvalidChunk
+        }
+        while i < line.len() && (line[i] == 32u8 || line[i] == 9u8) {
+            i += 1u64
+        }
+        if i < line.len() && line[i] == 61u8 {
+            i += 1u64
+            while i < line.len() && (line[i] == 32u8 || line[i] == 9u8) {
+                i += 1u64
+            }
+            if i < line.len() && line[i] == 34u8 {
+                i += 1u64
+                while i < line.len() && line[i] != 34u8 {
+                    if line[i] == 92u8 {
+                        i += 1u64
+                    }
+                    if i >= line.len() {
+                        fail Error.InvalidChunk
+                    }
+                    i += 1u64
+                }
+                if i == line.len() {
+                    fail Error.InvalidChunk
+                }
+                i += 1u64
+            } else {
+                let v = i
+                while i < line.len() && is_tchar(line[i]) {
+                    i += 1u64
+                }
+                if i == v {
+                    fail Error.InvalidChunk
+                }
+            }
+            while i < line.len() && (line[i] == 32u8 || line[i] == 9u8) {
+                i += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn h1_body(src: [u8], mut at: u64, f: H1Framing, limit: u64, header_limit: u64, close: bool, eof: bool) -> Vec<u8> fails { Error } {
+    if !f.chunked {
+        let n = match f.length {
+            .Some(v) => v,
+            .None => if close {
+                src.len() - at
+            } else {
+                0u64
+            },
+        }
+        if n > limit {
+            fail Error.BodyTooLarge
+        }
+        if n > src.len() - at || (close && !eof) {
+            fail Error.NeedMore
+        }
+        at += n
+        return src[(at - n)..at].to_vec()
+    }
+    let out: Vec<u8> = Vec.new()
+    let budget = header_limit
+    loop {
+        let start = at
+        let end = if budget > std.u64.MAX - at {
+            std.u64.MAX
+        } else {
+            at + budget
+        }
+        let n = h1_chunk_size(h1_line(src, mut at, end)?)?
+        budget -= at - start
+        if n == 0u64 {
+            let h = h1_headers(src, mut at, end)?
+            if h.contains("content-length") || h.contains("transfer-encoding") || h.contains("host") {
+                fail Error.SmugglingDetected
+            }
+            break
+        }
+        if n > limit - out.len() {
+            fail Error.BodyTooLarge
+        }
+        if n > src.len() - at {
+            fail Error.NeedMore
+        }
+        let start_data = at
+        at += n
+        if at == src.len() {
+            fail Error.NeedMore
+        }
+        if src[at] != 13u8 {
+            fail Error.SmugglingDetected
+        }
+        if at + 1u64 == src.len() {
+            fail Error.NeedMore
+        }
+        if src[at + 1u64] != 10u8 {
+            fail Error.SmugglingDetected
+        }
+        for i in start_data..at {
+            out.push(src[i])
+        }
+        at += 2u64
+    }
+    move out
+}
+
+pub fn decode_h1_request(src: [u8], max_header_bytes: u64, max_body_bytes: u64) -> DecodedH1Request fails { Error } {
+    let at = 0u64
+    let line = h1_line(src, mut at, max_header_bytes)?
+    let a = h1_find(line, 0u64, 32u8)
+    if a == line.len() {
+        fail Error.MalformedRequestLine
+    }
+    let b = h1_find(line, a + 1u64, 32u8)
+    if b == line.len() || !slice_eq_str(line[(b + 1u64)..line.len()], "HTTP/1.1") {
+        fail Error.MalformedRequestLine
+    }
+    let method = match Method.from_bytes(line[0..a]) {
+        .Some(m) => m,
+        .None => fail Error.MalformedRequestLine,
+    }
+    let path = h1_text(line[(a + 1u64)..b])?
+    h1_target(method, path)?
+    let h = h1_headers(src, mut at, max_header_bytes)?
+    let f = h1_framing(h)?
+    let hosts = h.get_all("host")
+    if hosts.len() != 1u64 {
+        fail Error.SmugglingDetected
+    }
+    h1_authority(hosts[0])?
+    let authority = hosts[0].clone()
+    let scheme = "http"
+    if method == .Connect {
+        authority = path.clone()
+    } else if path != "*" && path.byte(0) != 47u8 {
+        let u = Url.parse(path)?
+        authority = u.origin().authority()
+        scheme = u.scheme.clone()
+    }
+    let body = h1_body(src, mut at, f, max_body_bytes, max_header_bytes, false, false)?
+    DecodedH1Request {
+        head: RequestHead {
+            method,
+            scheme: move scheme,
+            authority: move authority,
+            path: move path,
+            headers: move h,
+        },
+        body: move body,
+        consumed: at,
+        keep_alive: f.persistent,
+    }
+}
+
+priv fn h1_response(src: [u8], method: Method, headers_limit: u64, body_limit: u64, eof: bool) -> DecodedH1Response fails { Error } {
+    let at = 0u64
+    let line = h1_line(src, mut at, headers_limit)?
+    if line.len() < 13u64 || !slice_eq_str(line[0..9], "HTTP/1.1 ") || line[12] != 32u8 {
+        fail Error.MalformedStatusLine
+    }
+    let status = h1_decimal(line[9..12])?.to_u16()
+    if status < 100u16 || status > 599u16 {
+        fail Error.MalformedStatusLine
+    }
+    let reason = h1_text(line[13..line.len()])?
+    let h = h1_headers(src, mut at, headers_limit)?
+    let f = h1_framing(h)?
+    if (status < 200u16 || status == 204u16) && (h.contains("content-length") || h.contains("transfer-encoding")) {
+        fail Error.ProtocolError
+    }
+    let empty = h1_bodyless(status) || method == .Head || (method == .Connect && status / 100u16 == 2u16)
+    let close = !empty && !f.chunked && match f.length {
+        .None => true,
+        .Some(_) => false,
+    }
+    let body: Vec<u8> = if empty {
+        Vec.new()
+    } else {
+        h1_body(src, mut at, f, body_limit, headers_limit, close, eof)?
+    }
+    DecodedH1Response {
+        head: ResponseHead {
+            status,
+            reason: move reason,
+            headers: move h,
+        },
+        body: move body,
+        consumed: at,
+        keep_alive: f.persistent && !close && status != 101u16 && !(method == .Connect && status / 100u16 == 2u16),
+    }
+}
+
+pub fn decode_h1_response(src: [u8], req_method: Method, max_header_bytes: u64, max_body_bytes: u64) -> DecodedH1Response fails { Error } {
+    h1_response(src, req_method, max_header_bytes, max_body_bytes, false)?
+}
+
+/// Complete a close-delimited response only after the transport reports EOF.
+pub fn decode_h1_response_at_eof(src: [u8], req_method: Method, max_header_bytes: u64, max_body_bytes: u64) -> DecodedH1Response fails { Error } {
+    h1_response(src, req_method, max_header_bytes, max_body_bytes, true)?
+}

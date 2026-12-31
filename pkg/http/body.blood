@@ -1,0 +1,116 @@
+namespace veil.http
+
+/// Default decompression bomb limit (32 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 33554432u64
+
+@derive(Copy, Eq)
+pub enum ContentEncoding {
+    Identity
+    Gzip
+    Deflate
+    Brotli
+    Zstd
+}
+
+pub fn ContentEncoding.from_header(raw: str) -> Option<ContentEncoding> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 || ascii_eq_ignore_case_str(trimmed, "identity") {
+        return .Some(.Identity)
+    }
+    if ascii_eq_ignore_case_str(trimmed, "gzip") || ascii_eq_ignore_case_str(trimmed, "x-gzip") {
+        return .Some(.Gzip)
+    }
+    if ascii_eq_ignore_case_str(trimmed, "deflate") {
+        return .Some(.Deflate)
+    }
+    if ascii_eq_ignore_case_str(trimmed, "br") {
+        return .Some(.Brotli)
+    }
+    if ascii_eq_ignore_case_str(trimmed, "zstd") {
+        return .Some(.Zstd)
+    }
+    .None
+}
+
+/// Decompresses an HTTP body using pure-Blood `std.compress` / `brotli` with strict `max_out` bomb protection.
+pub fn decompress_body(encoding: ContentEncoding, src: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    match encoding {
+        .Identity => {
+            if src.len() > max_out {
+                fail Error.DecompressionLimitExceeded
+            }
+            let out: Vec<u8> = Vec.with_capacity(src.len())
+            for i in 0u64..src.len() {
+                out.push(src[i])
+            }
+            out
+        },
+        .Gzip => {
+            try {
+                std.compress.gzip.decompress(src, max_out)?
+            } catch {
+                _ => fail Error.DecompressionFailed,
+            }
+        },
+        .Deflate => {
+            let opts = std.compress.deflate.Options {
+                max_out,
+                max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+                size_hint: 0u64,
+            }
+            try {
+                std.compress.deflate.inflate_zlib(src, opts)?
+            } catch {
+                _ => try {
+                    std.compress.deflate.inflate_raw(src, max_out)?
+                } catch {
+                    _ => fail Error.DecompressionFailed,
+                },
+            }
+        },
+        .Brotli => {
+            try {
+                brotli.decompress(src, max_out)?
+            } catch {
+                _ => fail Error.DecompressionFailed,
+            }
+        },
+        .Zstd => {
+            try {
+                std.compress.zstd.decompress(src, max_out)?
+            } catch {
+                _ => fail Error.DecompressionFailed,
+            }
+        },
+    }
+}
+
+/// Automatically decodes an HTTP body according to its `Content-Encoding` header
+/// (`identity`/absent, `gzip`, `deflate`, `br`, or `zstd`) with `max_out` bomb protection.
+pub fn decode_body_auto(headers: Headers, raw: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let encoding = match headers.get("content-encoding") {
+        .None => ContentEncoding.Identity,
+        .Some(val) => match ContentEncoding.from_header(val) {
+            .Some(enc) => enc,
+            .None => fail Error.DecompressionFailed,
+        },
+    }
+    decompress_body(encoding, raw, max_out)?
+}
+
+/// Compresses an HTTP body (`identity`, `gzip`, `deflate`, `br`).
+pub fn compress_body(encoding: ContentEncoding, src: [u8]) -> Vec<u8> fails { Error } {
+    match encoding {
+        .Identity => {
+            let out: Vec<u8> = Vec.with_capacity(src.len())
+            for i in 0u64..src.len() {
+                out.push(src[i])
+            }
+            out
+        },
+        .Gzip => std.compress.gzip.compress(src),
+        .Deflate => std.compress.deflate.deflate_zlib(src),
+        .Brotli => brotli.compress(src),
+        .Zstd => fail Error.ProtocolError,
+    }
+}

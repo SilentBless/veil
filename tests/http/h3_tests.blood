@@ -1,0 +1,228 @@
+namespace tests.http
+
+test "QPACK uses static indices, never-indexed sensitive names and RFC Huffman bytes" {
+    let fields = veil.http.Headers.new()
+    fields.items.push(veil.http.Header { name: ":method", value: "GET" })
+    fields.items.push(veil.http.Header { name: ":authority", value: "www.example.com" })
+    fields.append("cookie", "")?
+    fields.append("authorization", "")?
+    fields.append("x-frame-options", "sameorigin")?
+    let wire = veil.http.qpack_encode(fields, true)
+    assert std.slice.eq(wire.view_of(), b"\x00\x00\xd1\x50\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff\x75\x00\x7f\x45\x00\xff\x23")
+    let ack: Vec<u8> = Vec.new()
+    let d = veil.http.QpackDecoder.new(65536u64, 4096u64)
+    let decoded = d.decode(0u64, wire.view_of(), mut ack)?
+    assert decoded.get(":authority") is .Some("www.example.com")
+    assert decoded.get("x-frame-options") is .Some("sameorigin")
+    assert ack.len() == 0u64
+    assert (try d.decode(0u64, b"\x00\x00\x50\x81\xff", mut ack)) is .Err(.QpackDecodeFailed)
+    assert (try d.decode(0u64, b"\x00\x00\x50\x84\xff\xff\xff\xff", mut ack)) is .Err(.QpackDecodeFailed)
+}
+
+test "QPACK accepts each encoder instruction and both sides of Base" {
+    let d = veil.http.QpackDecoder.new(65536u64, 4096u64)
+    let _ = d.instruction(b"\x3f\xe1\xff\x03")?
+    let _ = d.instruction(b"\x41x\x01a")?
+    let _ = d.instruction(b"\x80\x01b")?
+    let _ = d.instruction(b"\xc0\x01c")?
+    let _ = d.instruction(b"\x02")?
+    let ack: Vec<u8> = Vec.new()
+    let fields = d.decode(132u64, b"\x05\x81\x81\x80\x10\x11\x01\x01d\x40\x01e", mut ack)?
+    assert fields.len() == 6u64
+    assert fields.items[0].value == "a" && fields.items[1].value == "b"
+    assert fields.items[2].name == ":authority" && fields.items[2].value == "c"
+    assert fields.items[3].value == "a" && fields.items[4].value == "d" && fields.items[5].value == "e"
+    assert std.slice.eq(ack.view_of(), b"\xff\x05")
+    let _ = d.instruction(b"\x20")?
+    assert (try d.decode(0u64, b"\x05\x00\x80", mut ack)) is .Err(.QpackDecodeFailed)
+}
+
+test "QPACK reconstructs required counts after a full 64 KiB table modulus" {
+    let d = veil.http.QpackDecoder.new(65536u64, 4096u64)
+    let _ = d.instruction(b"\x3f\xe1\xff\x03")?
+    let _ = d.instruction(b"\x41x\x01a")?
+    for _ in 1u64..4097u64 { let _ = d.instruction(b"\x00")? }
+    let ack: Vec<u8> = Vec.new()
+    let fields = d.decode(4u64, b"\x02\x00\x80", mut ack)?
+    assert fields.get("x") is .Some("a")
+    assert std.slice.eq(ack.view_of(), b"\x84")
+    assert (try d.decode(4u64, b"\x03\x00\x80", mut ack)) is .Err(.NeedMore)
+}
+
+priv fn h3_fragments(mut target: veil.http.Http3Connection, writes: [veil.http.H3StreamWrite]) -> Vec<veil.http.H3Event> fails { veil.http.Error } {
+    let events: Vec<veil.http.H3Event> = Vec.new()
+    for i in 0u64..writes.len() {
+        let w = writes[i]
+        for j in 0u64..w.data.len() {
+            let next = target.feed_stream(w.stream_id, w.data[j..(j + 1u64)], w.fin && j + 1u64 == w.data.len())?
+            for k in 0u64..next.len() { events.push(next[k].clone()) }
+        }
+    }
+    events
+}
+
+test "H3 exchanges fragmented requests and responses and captures each profile in order" {
+    for spec in [veil.http.H3FingerprintSpec.chrome(), veil.http.H3FingerprintSpec.safari(), veil.http.H3FingerprintSpec.firefox()] {
+        let client = veil.http.Http3Connection.new_client(spec)
+        let server = veil.http.Http3Connection.new_server()
+        assert client.is_open()
+        assert server.is_open()
+        client.queue_grease_uni_stream_if_allowed(100u64)?
+        let headers = veil.http.Headers.new()
+        headers.append("x-sample", "abc")?
+        let head = veil.http.RequestHead { method: .Post, scheme: "https", authority: "www.example.com", path: "/upload", headers: move headers }
+        client.open_request(0u64, head, b"input")?
+        let req = client.take_writes()
+        let got = h3_fragments(mut server, req.view_of())?
+        assert got.len() == 2u64 && got[0] is .PeerSettingsReceived
+        if got[1] is .RequestReceived { stream_id, head, body } {
+            assert stream_id == 0u64 && head.method == .Post && head.path == "/upload"
+            assert head.headers.get("x-sample") is .Some("abc") && std.slice.eq(body.view_of(), b"input")
+        } else { assert false }
+        if server.observed_fingerprint() is .Some(f) {
+            assert f.saw_qpack_encoder_stream && f.saw_qpack_decoder_stream
+            let observed = f.to_spec()
+            for i in 0u64..4u64 { assert f.pseudo_order[i] == spec.pseudo_order[i] && observed.pseudo_order[i] == spec.pseudo_order[i] }
+            for i in 0u64..spec.settings.len() { assert f.settings[i] == spec.settings[i] }
+            if spec.grease_setting is .Some((key, val)) { assert f.settings[spec.settings.len()] == veil.http.H3Setting { id: key, value: val } }
+            if spec.grease_uni_stream_type is .Some(_) { assert f.saw_grease_uni_stream }
+            if spec.grease_frame_id is .Some(gf) {
+                assert f.grease_frame_ids.len() == 1u64 && f.grease_frame_ids[0] == gf
+            }
+        } else { assert false }
+        server.send_response(0u64, veil.http.ResponseHead { status: 201u16, reason: "", headers: veil.http.Headers.new() }, b"output")?
+        let res = server.take_writes()
+        let received = h3_fragments(mut client, res.view_of())?
+        assert received.len() == 2u64
+        if received[1] is .ResponseReceived { stream_id, head, body } {
+            assert stream_id == 0u64 && head.status == 201u16 && std.slice.eq(body.view_of(), b"output")
+        } else { assert false }
+    }
+}
+
+test "H3 seeded GREASE emits distinct IDs for Chrome and respects peer initial_max_streams_uni" {
+    assert veil.http.h3_grease_id(0u64) == 33u64
+    assert veil.http.h3_grease_id(1u64) == 64u64
+    assert veil.http.h3_grease_id(2u64) == 95u64
+    let seed_a = [0x11u8; 32]
+    let seed_b = [0x22u8; 32]
+    let spec_a = veil.http.H3FingerprintSpec.chrome_seeded(seed_a)
+    let spec_b = veil.http.H3FingerprintSpec.chrome_seeded(seed_b)
+    assert spec_a.grease_setting != spec_b.grease_setting
+    assert spec_a.grease_frame_id != spec_b.grease_frame_id
+    assert spec_a.grease_uni_stream_type != spec_b.grease_uni_stream_type
+
+    let ff = veil.http.H3FingerprintSpec.firefox()
+    let sf = veil.http.H3FingerprintSpec.safari()
+    assert ff.grease_uni_stream_type is .None
+    assert sf.grease_uni_stream_type is .None
+
+    // Against a peer advertising only 3 uni streams, stream 14 is withheld.
+    let limited = veil.http.Http3Connection.new_client(spec_a)
+    limited.queue_grease_uni_stream_if_allowed(3u64)?
+    assert limited.take_writes().len() == 3u64
+
+    let client = veil.http.Http3Connection.new_client(spec_a)
+    client.queue_grease_uni_stream_if_allowed(103u64)?
+    let server = veil.http.Http3Connection.new_server()
+    let writes = client.take_writes()
+    assert writes.len() == 4u64
+    assert writes[0].stream_id == 2u64
+    assert writes[1].stream_id == 6u64
+    assert writes[2].stream_id == 10u64
+    assert writes[3].stream_id == 14u64
+    let events = h3_fragments(mut server, writes.view_of())?
+    assert events.len() == 1u64 && events[0] is .PeerSettingsReceived
+    if server.observed_fingerprint() is .Some(obs) {
+        assert obs.saw_qpack_encoder_stream
+        assert obs.saw_qpack_decoder_stream
+        assert obs.saw_grease_uni_stream
+        assert obs.grease_frame_ids.len() == 1u64
+        if spec_a.grease_frame_id is .Some(gf) {
+            assert obs.grease_frame_ids[0] == gf
+        } else { assert false }
+    } else { assert false }
+}
+
+test "H3 ignores unrecognized streams and frames including GREASE" {
+    let c = veil.http.Http3Connection.new_server()
+    let ignored = c.feed_stream(2u64, b"\x21\x02\x06\x08\x09", true)?
+    assert ignored.len() == 0u64
+    let settings = c.feed_stream(6u64, b"\x00\x04\x00\x21\x01x", false)?
+    assert settings.len() == 1u64 && settings[0] is .PeerSettingsReceived
+    let got = c.feed_stream(0u64, b"\x21\x02xx", false)?
+    assert got.len() == 0u64
+    let end = c.feed_stream(0u64, b"\x01\x08\x00\x00\xd1\xd7\xc1\x50\x01x\x21\x00", true)?
+    assert end.len() == 1u64 && end[0] is .RequestReceived { .. }
+}
+
+test "H3 rejects HTTP/2-only frames and enforces unique critical streams and SETTINGS first" {
+    for tag in [2u8, 6u8, 8u8, 9u8] {
+        let control = veil.http.Http3Connection.new_server()
+        let frame = [tag, 0u8]
+        let _ = control.feed_stream(2u64, b"\x00\x04\x00", false)?
+        assert (try control.feed_stream(2u64, frame, false)) is .Err(.ProtocolError)
+        let req = veil.http.Http3Connection.new_server()
+        assert (try req.feed_stream(0u64, frame, false)) is .Err(.ProtocolError)
+    }
+    for tag in [0u8, 2u8, 3u8] {
+        let c = veil.http.Http3Connection.new_server()
+        let prefix = [tag]
+        let _ = c.feed_stream(2u64, prefix, false)?
+        assert (try c.feed_stream(6u64, prefix, false)) is .Err(.ProtocolError)
+    }
+    let c = veil.http.Http3Connection.new_server()
+    assert (try c.feed_stream(2u64, b"\x00\x21\x00", false)) is .Err(.ProtocolError)
+}
+
+test "QPACK bounds repeated indexed entries by decoded field size" {
+    let d = veil.http.QpackDecoder.new(65536u64, 84u64)
+    let ack: Vec<u8> = Vec.new()
+    let fit = d.decode(0u64, b"\x00\x00\xd1\xd1", mut ack)?
+    assert fit.len() == 2u64
+    assert (try d.decode(0u64, b"\x00\x00\xd1\xd1\xd1", mut ack)) is .Err(.HeaderListTooLarge)
+}
+
+test "H3 unblocks a finished request and acknowledges its dynamic section on the decoder stream" {
+    let c = veil.http.Http3Connection.new_server()
+    let _ = c.take_writes()
+    let waiting = c.feed_stream(0u64, b"\x01\x06\x02\x00\xd1\xd7\xc1\x80", true)?
+    assert waiting.len() == 0u64
+    let _ = c.feed_stream(2u64, b"\x02\x3f\xe1\xff\x03\xc0\x01", false)?
+    let end = c.feed_stream(2u64, b"x", false)?
+    assert end.len() == 1u64
+    if end[0] is .RequestReceived { head, .. } { assert head.authority == "x" } else { assert false }
+    let ack = c.take_writes()
+    assert ack.len() == 1u64 && ack[0].stream_id == 11u64 && std.slice.eq(ack[0].data.view_of(), b"\x80")
+}
+
+test "H3 GOAWAY prevents creating requests at the peer cutoff" {
+    let c = veil.http.Http3Connection.new_client(veil.http.H3FingerprintSpec.chrome())
+    assert c.is_open()
+    let got = c.feed_stream(3u64, b"\x00\x04\x00\x07\x01\x04", false)?
+    assert got.len() == 2u64 && got[1] is .GoAway { id: 4 }
+    assert !c.is_open()
+    let h = veil.http.RequestHead { method: .Get, scheme: "https", authority: "example.com", path: "/", headers: veil.http.Headers.new() }
+    assert (try c.open_request(4u64, h, b"")) is .Err(.ProtocolError)
+    c.open_request(0u64, h, b"")?
+    assert (try c.feed_stream(3u64, b"\x07\x01\x08", false)) is .Err(.ProtocolError)
+}
+
+test "H3 rejects requests when the DATA length differs from content-length" {
+    let c = veil.http.Http3Connection.new_server()
+    let frame = b"\x01\x09\x00\x00\xd4\xd7\xc1\x50\x01x\xc4\x00\x01x"
+    assert (try c.feed_stream(0u64, frame, true)) is .Err(.MalformedHeader)
+}
+
+test "QPACK rejects impossible modular counts, invalid bases and unannounced references" {
+    let d = veil.http.QpackDecoder.new(128u64, 4096u64)
+    let ack: Vec<u8> = Vec.new()
+    for block in [b"\x09\x00", b"\x01\x00", b"\x07\x00", b"\x02\x81", b"\x00\x80"] {
+        assert (try d.decode(0u64, block, mut ack)) is .Err(.QpackDecodeFailed)
+    }
+    let _ = d.instruction(b"\x3f\x61")?
+    let _ = d.instruction(b"\x41x\x01a")?
+    assert (try d.decode(0u64, b"\x00\x01\x80", mut ack)) is .Err(.QpackDecodeFailed)
+    assert (try d.decode(0u64, b"\x02\x00\xc1", mut ack)) is .Err(.QpackDecodeFailed)
+    assert ack.len() == 0u64
+}

@@ -1,0 +1,480 @@
+namespace veil
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5GreetingWire {
+    @octet.constant(value: 5) fn version() -> u8
+    @octet.length_of(methods, min: 1, limit: 255) fn nmethods() -> u8
+    fn methods() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5ChoiceWire {
+    @octet.constant(value: 5) fn version() -> u8
+    fn method() -> u8
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5AuthReqWire {
+    @octet.constant(value: 1) fn version() -> u8
+    @octet.length_of(username, min: 1, limit: 255) fn ulen() -> u8
+    fn username() -> [u8]
+    @octet.length_of(password, limit: 255) fn plen() -> u8
+    fn password() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5AuthRespWire {
+    @octet.constant(value: 1) fn version() -> u8
+    fn status() -> u8
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5DomainConnectWire {
+    @octet.constant(value: 5) fn version() -> u8
+    @octet.constant(value: 1) fn command() -> u8
+    @octet.constant(value: 0) fn reserved() -> u8
+    @octet.constant(value: 3) fn atyp() -> u8
+    @octet.length_of(domain, min: 1, limit: 255) fn domain_len() -> u8
+    fn domain() -> [u8]
+    fn port() -> u16
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5Ipv4ConnectWire {
+    @octet.constant(value: 5) fn version() -> u8
+    @octet.constant(value: 1) fn command() -> u8
+    @octet.constant(value: 0) fn reserved() -> u8
+    @octet.constant(value: 1) fn atyp() -> u8
+    fn ip4() -> [u8; 4]
+    fn port() -> u16
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5Ipv6ConnectWire {
+    @octet.constant(value: 5) fn version() -> u8
+    @octet.constant(value: 1) fn command() -> u8
+    @octet.constant(value: 0) fn reserved() -> u8
+    @octet.constant(value: 4) fn atyp() -> u8
+    fn ip6() -> [u8; 16]
+    fn port() -> u16
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service Socks5ReplyPrefixWire {
+    @octet.constant(value: 5) fn version() -> u8
+    fn reply() -> u8
+    @octet.constant(value: 0) fn reserved() -> u8
+    fn atyp() -> u8
+}
+
+pub struct ProxyAuth {
+    pub username: str
+    pub password: str
+}
+
+pub enum ProxyConfig {
+    HttpConnect {
+        host: str
+        port: u16
+        auth: Option<ProxyAuth>
+    }
+    Socks5 {
+        host: str
+        port: u16
+        auth: Option<ProxyAuth>
+        remote_dns: bool
+    }
+}
+
+pub fn ProxyConfig.http(host: str, port: u16) -> ProxyConfig {
+    ProxyConfig.HttpConnect {
+        host: host.clone(),
+        port,
+        auth: .None,
+    }
+}
+
+pub fn ProxyConfig.socks5(host: str, port: u16) -> ProxyConfig {
+    ProxyConfig.Socks5 {
+        host: host.clone(),
+        port,
+        auth: .None,
+        remote_dns: false,
+    }
+}
+
+pub fn ProxyConfig.socks5h(host: str, port: u16) -> ProxyConfig {
+    ProxyConfig.Socks5 {
+        host: host.clone(),
+        port,
+        auth: .None,
+        remote_dns: true,
+    }
+}
+
+pub fn ProxyConfig.with_auth(move p: ProxyConfig, username: str, password: str) -> ProxyConfig {
+    let creds = Option.Some(ProxyAuth {
+        username: username.clone(),
+        password: password.clone(),
+    })
+    match move p {
+        .HttpConnect { host, port, auth: _ } => ProxyConfig.HttpConnect {
+            host,
+            port,
+            auth: move creds,
+        },
+        .Socks5 { host, port, auth: _, remote_dns } => ProxyConfig.Socks5 {
+            host,
+            port,
+            auth: move creds,
+            remote_dns,
+        },
+    }
+}
+
+/// Parses `"http://[user:pass@]host:port"`, `"socks5://[user:pass@]host:port"`, or `"socks5h://[user:pass@]host:port"`.
+pub fn ProxyConfig.parse(raw_url: str) -> ProxyConfig fails { Error } {
+    let parsed = try {
+        std.url.parse(raw_url)?
+    } catch {
+        _ => fail Error.io("invalid proxy URL"),
+    }
+    if parsed.host.len() == 0u64 {
+        fail Error.io("proxy URL missing host")
+    }
+    let host = parsed.host.clone()
+    let scheme = parsed.scheme.clone()
+    let default_port = if scheme == "http" {
+        8080u16
+    } else if scheme == "socks5" || scheme == "socks5h" {
+        1080u16
+    } else {
+        fail Error.io("unsupported proxy scheme (expected http, socks5, or socks5h)")
+    }
+    let port = parsed.port ?? default_port
+    let user = parsed.username()
+    let auth: Option<ProxyAuth> = if user.len() > 0u64 {
+        .Some(ProxyAuth {
+            username: user.to_owned(),
+            password: parsed.password().to_owned(),
+        })
+    } else {
+        .None
+    }
+    if scheme == "http" {
+        return ProxyConfig.HttpConnect { host, port, auth }
+    }
+    ProxyConfig.Socks5 {
+        host,
+        port,
+        auth,
+        remote_dns: scheme == "socks5h",
+    }
+}
+
+pub fn ProxyConfig.cache_key(p: Option<ProxyConfig>) -> str {
+    let .Some(cfg) = p else {
+        return "direct"
+    }
+    match cfg {
+        .HttpConnect { host, port, auth } => {
+            let tag = if auth is .Some(a) { a.username } else { "" }
+            "http://${tag}@${host}:${port}"
+        },
+        .Socks5 { host, port, auth, remote_dns } => {
+            let proto = if remote_dns { "socks5h" } else { "socks5" }
+            let tag = if auth is .Some(a) { a.username } else { "" }
+            "${proto}://${tag}@${host}:${port}"
+        },
+    }
+}
+
+fn remaining_deadline(deadline_ns: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = mono_now_ns()
+    if now >= deadline_ns {
+        fail Error.timeout()
+    }
+    deadline_ns - now
+}
+
+priv fn recv_at_least(
+    mut ch: TcpChannel,
+    mut buf: Vec<u8>,
+    needed: u64,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while buf.len() < needed {
+        let got = ch.recv_chunk(mut buf, deadline_ns)?
+        if got == 0u64 {
+            fail Error.io("proxy closed connection unexpectedly")
+        }
+    }
+}
+
+priv fn format_host_port(host: str, port: u16) -> str {
+    if host.contains(":") && !host.starts_with("[") {
+        "[${host}]:${port}"
+    } else {
+        "${host}:${port}"
+    }
+}
+
+priv fn basic_auth_header_value(username: str, password: str) -> str {
+    let raw = std.bytes.of_str("${username}:${password}")
+    let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+    "Basic ${encoded}"
+}
+
+priv fn tunnel_http_connect(
+    mut ch: TcpChannel,
+    target_host: str,
+    target_port: u16,
+    auth: Option<ProxyAuth>,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let authority = format_host_port(target_host, target_port)
+    let headers = veil.http.Headers.new()
+    try {
+        headers.append("Host", authority)?
+        if auth is .Some(creds) {
+            headers.append("Proxy-Authorization", basic_auth_header_value(creds.username, creds.password))?
+        }
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    let head = veil.http.RequestHead {
+        method: .Connect,
+        scheme: "",
+        authority: authority.clone(),
+        path: authority,
+        headers: move headers,
+    }
+    let wire: Vec<u8> = Vec.new()
+    try {
+        veil.http.encode_h1_request(head, [], mut wire)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    ch.send_all(wire.view_of(), deadline_ns)?
+
+    let rx: Vec<u8> = Vec.new()
+    loop {
+        let got = ch.recv_chunk(mut rx, deadline_ns)?
+        if got == 0u64 {
+            fail Error.io("HTTP CONNECT proxy closed connection before tunnel established")
+        }
+        // Check if \r\n\r\n header terminator arrived (CONNECT 2xx response has no body).
+        let end_pos = std.bytes.find(rx.view_of(), 0u64, rx.len(), b"\r\n\r\n")
+        if end_pos < rx.len() {
+            let header_block_end = end_pos + 4u64
+            if rx.len() != header_block_end {
+                fail Error.io("HTTP CONNECT proxy sent unexpected trailing bytes before TLS")
+            }
+            let decoded = try {
+                veil.http.decode_h1_response(rx.view_of(), .Connect, 16384u64, 0u64)?
+            } catch {
+                e => fail Error.from_http(e),
+            }
+            if decoded.head.status < 200u16 || decoded.head.status >= 300u16 {
+                fail Error.io("HTTP CONNECT proxy rejected tunnel with status ${decoded.head.status}")
+            }
+            return
+        }
+        if rx.len() > TCP_SCRATCH_BYTES {
+            fail Error.io("HTTP CONNECT proxy response headers exceeded 16 KiB")
+        }
+    }
+}
+
+priv const SOCKS5_AUTH_NONE: u8 = 0x00u8
+priv const SOCKS5_AUTH_USERPASS: u8 = 0x02u8
+priv const SOCKS5_ATYP_IPV4: u8 = 0x01u8
+priv const SOCKS5_ATYP_DOMAIN: u8 = 0x03u8
+priv const SOCKS5_ATYP_IPV6: u8 = 0x04u8
+
+priv fn tunnel_socks5(
+    mut ch: TcpChannel,
+    target_host: str,
+    target_port: u16,
+    auth: Option<ProxyAuth>,
+    remote_dns: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Error } {
+    let methods: [u8] = if auth is .Some(_) {
+        [SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS]
+    } else {
+        [SOCKS5_AUTH_NONE]
+    }
+    let greet: Vec<u8> = Vec.new()
+    let _ = try {
+        Socks5GreetingWire.append(mut greet, methods: methods)?
+    } catch {
+        _ => fail Error.io("failed to encode SOCKS5 greeting"),
+    }
+    ch.send_all(greet.view_of(), deadline_ns)?
+
+    let rx: Vec<u8> = Vec.new()
+    recv_at_least(mut ch, mut rx, 2u64, deadline_ns)?
+    if rx.len() != 2u64 {
+        fail Error.io("SOCKS5 proxy sent unexpected greeting bytes")
+    }
+    let chosen_method = try {
+        Socks5ChoiceWire.view(rx.view_of())?.method()
+    } catch {
+        _ => fail Error.io("invalid SOCKS5 greeting response"),
+    }
+    rx.clear()
+
+    if chosen_method == SOCKS5_AUTH_USERPASS {
+        let .Some(creds) = auth else {
+            fail Error.io("SOCKS5 proxy required username/password authentication")
+        }
+        let ubytes = std.bytes.of_str(creds.username)
+        let pbytes = std.bytes.of_str(creds.password)
+        let auth_wire: Vec<u8> = Vec.new()
+        let _ = try {
+            Socks5AuthReqWire.append(
+                mut auth_wire,
+                username: ubytes.view_of(),
+                password: pbytes.view_of(),
+            )?
+        } catch {
+            _ => fail Error.io("SOCKS5 credentials exceed 255 bytes"),
+        }
+        ch.send_all(auth_wire.view_of(), deadline_ns)?
+        recv_at_least(mut ch, mut rx, 2u64, deadline_ns)?
+        if rx.len() != 2u64 {
+            fail Error.io("invalid SOCKS5 auth response length")
+        }
+        let auth_status = try {
+            Socks5AuthRespWire.view(rx.view_of())?.status()
+        } catch {
+            _ => fail Error.io("malformed SOCKS5 auth response"),
+        }
+        if auth_status != 0u8 {
+            fail Error.io("SOCKS5 authentication rejected")
+        }
+        rx.clear()
+    } else if chosen_method != SOCKS5_AUTH_NONE {
+        fail Error.io("SOCKS5 proxy rejected offered authentication methods")
+    }
+
+    let req_wire: Vec<u8> = Vec.new()
+    let clean_host = strip_ipv6_brackets(target_host)
+    let parsed_ip = try std.sys.IpAddr.parse(clean_host)
+    match parsed_ip {
+        .Ok(.V4(ip4)) => {
+            let _ = try {
+                Socks5Ipv4ConnectWire.append(mut req_wire, ip4: ip4.octets(), port: target_port)?
+            } catch {
+                _ => fail Error.io("failed to encode SOCKS5 IPv4 request"),
+            }
+        },
+        .Ok(.V6(ip6)) => {
+            let _ = try {
+                Socks5Ipv6ConnectWire.append(mut req_wire, ip6: ip6.octets(), port: target_port)?
+            } catch {
+                _ => fail Error.io("failed to encode SOCKS5 IPv6 request"),
+            }
+        },
+        .Err(_) => {
+            if remote_dns {
+                let dbytes = std.bytes.of_str(clean_host)
+                let _ = try {
+                    Socks5DomainConnectWire.append(mut req_wire, domain: dbytes.view_of(), port: target_port)?
+                } catch {
+                    _ => fail Error.io("SOCKS5h hostname exceeds 255 bytes"),
+                }
+            } else {
+                let resolved = resolve_host_addrs(clean_host, target_port)?
+                match resolved[0].ip() {
+                    .V4(ip4) => {
+                        let _ = try {
+                            Socks5Ipv4ConnectWire.append(mut req_wire, ip4: ip4.octets(), port: target_port)?
+                        } catch {
+                            _ => fail Error.io("failed to encode SOCKS5 IPv4 request"),
+                        }
+                    },
+                    .V6(ip6) => {
+                        let _ = try {
+                            Socks5Ipv6ConnectWire.append(mut req_wire, ip6: ip6.octets(), port: target_port)?
+                        } catch {
+                            _ => fail Error.io("failed to encode SOCKS5 IPv6 request"),
+                        }
+                    },
+                }
+            }
+        },
+    }
+    ch.send_all(req_wire.view_of(), deadline_ns)?
+
+    recv_at_least(mut ch, mut rx, 5u64, deadline_ns)?
+    let (reply_code, reply_atyp) = try {
+        let p = Socks5ReplyPrefixWire.view(rx[0..4])?
+        (p.reply(), p.atyp())
+    } catch {
+        _ => fail Error.io("malformed SOCKS5 connect reply"),
+    }
+    if reply_code != 0u8 {
+        fail Error.io("SOCKS5 connect failed with reply code ${reply_code}")
+    }
+    let total_reply_len = match reply_atyp {
+        SOCKS5_ATYP_IPV4 => 4u64 + 4u64 + 2u64,
+        SOCKS5_ATYP_IPV6 => 4u64 + 16u64 + 2u64,
+        SOCKS5_ATYP_DOMAIN => 4u64 + 1u64 + rx[4].to_u64() + 2u64,
+        _ => fail Error.io("unknown SOCKS5 reply address type"),
+    }
+    recv_at_least(mut ch, mut rx, total_reply_len, deadline_ns)?
+    if rx.len() != total_reply_len {
+        fail Error.io("SOCKS5 proxy sent unexpected bytes before tunnel start")
+    }
+}
+
+/// Opens a TCP connection directly to `target_host:target_port` or tunnels through an HTTP CONNECT / SOCKS5 / SOCKS5h proxy.
+pub fn open_tcp_stream(
+    proxy: Option<ProxyConfig>,
+    target_host: str,
+    target_port: u16,
+    deadline_ns: u64,
+) -> TcpChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Error } {
+    let .Some(cfg) = proxy else {
+        let addrs = resolve_host_addrs(target_host, target_port)?
+        return TcpChannel.connect_addrs(addrs.view_of(), remaining_deadline(deadline_ns)?)?
+    }
+    match cfg {
+        .HttpConnect { host, port, auth } => {
+            let proxy_addrs = resolve_host_addrs(host, port)?
+            let ch = TcpChannel.connect_addrs(proxy_addrs.view_of(), remaining_deadline(deadline_ns)?)?
+            try {
+                tunnel_http_connect(mut ch, target_host, target_port, auth, deadline_ns)?
+            } catch {
+                e => {
+                    ch.close()
+                    fail e
+                },
+            }
+            ch
+        },
+        .Socks5 { host, port, auth, remote_dns } => {
+            let proxy_addrs = resolve_host_addrs(host, port)?
+            let ch = TcpChannel.connect_addrs(proxy_addrs.view_of(), remaining_deadline(deadline_ns)?)?
+            try {
+                tunnel_socks5(mut ch, target_host, target_port, auth, remote_dns, deadline_ns)?
+            } catch {
+                e => {
+                    ch.close()
+                    fail e
+                },
+            }
+            ch
+        },
+    }
+}

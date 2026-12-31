@@ -1,0 +1,24 @@
+namespace veil.browser
+
+@derive(Copy, Eq)
+pub enum Intent {
+    Navigate
+    FormSubmit
+    SameOriginFetch
+    CrossOriginFetch
+    SubresourceScript
+    SubresourceStyle
+    SubresourceImage
+}
+
+@derive(Copy, Eq)
+pub enum Activation {
+    User
+    Script
+}
+
+@derive(Copy, Eq)
+pub enum WireFraming {
+    Http1
+    Multiplexed
+}

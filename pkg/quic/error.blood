@@ -1,0 +1,35 @@
+namespace veil.quic
+
+@derive(Copy, Eq)
+pub enum TransportError {
+    NoError
+    InternalError
+    ConnectionRefused
+    FlowControlError
+    StreamLimitError
+    StreamStateError
+    FinalSizeError
+    FrameEncodingError
+    TransportParameterError
+    ConnectionIdLimitError
+    ProtocolViolation
+    InvalidToken
+    ApplicationError
+    CryptoBufferExceeded
+    KeyUpdateError
+    AeadLimitReached
+    NoViablePath
+    CryptoAlert { code: u8 }
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    NeedMore
+    Transport { kind: TransportError }
+    Tls { kind: veil.tls.Error }
+    AmplificationBlocked
+    StreamOverlapConflict
+    PacketDecryptFailed
+    BufferTooSmall
+    InvalidState
+}

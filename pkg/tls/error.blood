@@ -1,0 +1,104 @@
+namespace veil.tls
+
+@derive(Copy, Eq)
+pub enum Alert {
+    CloseNotify
+    UnexpectedMessage
+    BadRecordMac
+    RecordOverflow
+    HandshakeFailure
+    BadCertificate
+    UnsupportedCertificate
+    CertificateRevoked
+    CertificateExpired
+    CertificateUnknown
+    IllegalParameter
+    UnknownCa
+    AccessDenied
+    DecodeError
+    DecryptError
+    ProtocolVersion
+    InsufficientSecurity
+    InternalError
+    InappropriateFallback
+    MissingExtension
+    UnsupportedExtension
+    UnrecognizedName
+    BadCertificateStatusResponse
+    CertificateRequired
+    NoApplicationProtocol
+    EchRequired
+}
+
+pub fn Alert.to_code(a: Alert) -> u8 {
+    match a {
+        .CloseNotify => 0u8,
+        .UnexpectedMessage => 10u8,
+        .BadRecordMac => 20u8,
+        .RecordOverflow => 22u8,
+        .HandshakeFailure => 40u8,
+        .BadCertificate => 42u8,
+        .UnsupportedCertificate => 43u8,
+        .CertificateRevoked => 44u8,
+        .CertificateExpired => 45u8,
+        .CertificateUnknown => 46u8,
+        .IllegalParameter => 47u8,
+        .UnknownCa => 48u8,
+        .AccessDenied => 49u8,
+        .DecodeError => 50u8,
+        .DecryptError => 51u8,
+        .ProtocolVersion => 70u8,
+        .InsufficientSecurity => 71u8,
+        .InternalError => 80u8,
+        .InappropriateFallback => 86u8,
+        .MissingExtension => 109u8,
+        .UnsupportedExtension => 110u8,
+        .UnrecognizedName => 112u8,
+        .BadCertificateStatusResponse => 113u8,
+        .CertificateRequired => 116u8,
+        .NoApplicationProtocol => 120u8,
+        .EchRequired => 121u8,
+    }
+}
+
+pub fn Alert.from_code(code: u8) -> Alert {
+    if code == 0u8 { return .CloseNotify }
+    if code == 10u8 { return .UnexpectedMessage }
+    if code == 20u8 { return .BadRecordMac }
+    if code == 22u8 { return .RecordOverflow }
+    if code == 40u8 { return .HandshakeFailure }
+    if code == 42u8 { return .BadCertificate }
+    if code == 43u8 { return .UnsupportedCertificate }
+    if code == 44u8 { return .CertificateRevoked }
+    if code == 45u8 { return .CertificateExpired }
+    if code == 46u8 { return .CertificateUnknown }
+    if code == 47u8 { return .IllegalParameter }
+    if code == 48u8 { return .UnknownCa }
+    if code == 49u8 { return .AccessDenied }
+    if code == 50u8 { return .DecodeError }
+    if code == 51u8 { return .DecryptError }
+    if code == 70u8 { return .ProtocolVersion }
+    if code == 71u8 { return .InsufficientSecurity }
+    if code == 86u8 { return .InappropriateFallback }
+    if code == 109u8 { return .MissingExtension }
+    if code == 110u8 { return .UnsupportedExtension }
+    if code == 112u8 { return .UnrecognizedName }
+    if code == 113u8 { return .BadCertificateStatusResponse }
+    if code == 116u8 { return .CertificateRequired }
+    if code == 120u8 { return .NoApplicationProtocol }
+    if code == 121u8 { return .EchRequired }
+    .InternalError
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    NeedMore
+    ProtocolAlert { alert: Alert }
+    PeerAlert { alert: Alert }
+    Pki { kind: veil.pki.Error }
+    BufferTooSmall
+    CryptoFailure
+    FloodDetected
+    InvalidState
+    EchRejected
+}

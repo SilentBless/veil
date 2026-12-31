@@ -1,0 +1,85 @@
+namespace tests.tls
+
+test "rfc8448_1rtt_key_schedule_and_record_roundtrip" {
+    // RFC 8448 Section 3 exact Early Secret for TLS_AES_128_GCM_SHA256 with no PSK:
+    // Early Secret = 33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a
+    let ks = veil.tls.KeySchedule.new_early(.Aes128GcmSha256, .None)?
+    let expected_derived_hex = "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
+    let expected_derived = signet.encoding.hex_decode_alloc(
+        std.bytes.of_str(expected_derived_hex).view_of(),
+    )?
+
+    let empty_h = veil.tls.empty_transcript_hash(.Sha256)?
+    let derived = veil.tls.derive_secret_with_hash(
+        .Sha256,
+        ks.current_secret.view_of(),
+        [0x64u8, 0x65u8, 0x72u8, 0x69u8, 0x76u8, 0x65u8, 0x64u8],
+        empty_h.view_of(),
+    )?
+    assert derived.len() == expected_derived.len()
+    for i in 0u64..32u64 {
+        assert derived[i] == expected_derived[i]
+    }
+
+    // RFC 8448 Section 3 shared ECDHE secret & Hello transcript hash:
+    let ecdhe = signet.encoding.hex_decode_alloc(
+        std.bytes.of_str(
+            "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d",
+        ).view_of(),
+    )?
+    let hello_hash = signet.encoding.hex_decode_alloc(
+        std.bytes.of_str(
+            "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8",
+        ).view_of(),
+    )?
+    let (c_hs, s_hs) = ks.advance_to_handshake(ecdhe.view_of(), hello_hash.view_of())?
+
+    let exp_c_hs = signet.encoding.hex_decode_alloc(
+        std.bytes.of_str(
+            "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21",
+        ).view_of(),
+    )?
+    let exp_s_hs = signet.encoding.hex_decode_alloc(
+        std.bytes.of_str(
+            "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+        ).view_of(),
+    )?
+    for i in 0u64..32u64 {
+        assert c_hs.secret[i] == exp_c_hs[i]
+        assert s_hs.secret[i] == exp_s_hs[i]
+    }
+
+    // Seal and open padded TLS 1.3 records
+    let tx = veil.tls.RecordCipher.from_secret(c_hs, 0u64)?
+    let rx = veil.tls.RecordCipher.from_secret(c_hs, 0u64)?
+    let wire: Vec<u8> = Vec.new()
+    let msg = std.bytes.of_str("ping over tls 1.3")
+    tx.seal_record(veil.tls.CONTENT_APPLICATION_DATA, msg.view_of(), 11u64, mut wire)?
+
+    let frame = veil.tls.parse_outer_record(wire.view_of(), true)?
+    assert frame.content_type == veil.tls.CONTENT_APPLICATION_DATA
+    let hdr = [wire[0], wire[1], wire[2], wire[3], wire[4]]
+    let (ctype, plain) = rx.open_record(
+        hdr,
+        wire[frame.payload_offset..(frame.payload_offset + frame.payload_len)],
+    )?
+    assert ctype == veil.tls.CONTENT_APPLICATION_DATA
+    assert plain.len() == msg.len()
+    for i in 0u64..msg.len() {
+        assert plain[i] == msg[i]
+    }
+
+    // Tampered ciphertext byte must fail with BadRecordMac alert
+    wire[10] ^= 0x01u8
+    let tampered = try rx.open_record(
+        hdr,
+        wire[frame.payload_offset..(frame.payload_offset + frame.payload_len)],
+    )
+    assert tampered is .Err(veil.tls.Error.ProtocolAlert { alert: .BadRecordMac })
+
+    tx.wipe()
+    rx.wipe()
+    c_hs.wipe()
+    s_hs.wipe()
+    ks.wipe()
+}

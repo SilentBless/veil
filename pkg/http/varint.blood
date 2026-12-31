@@ -1,0 +1,37 @@
+namespace veil.http
+
+/// RFC 9000 Section 16 variable-length 62-bit big-endian integer max value (`2^62 - 1`).
+pub const VARINT_MAX: u64 = octet.VARINT62_MAX
+
+/// Encoded byte width (`1`, `2`, `4`, or `8`) for an RFC 9000 / RFC 9114 62-bit varint.
+pub fn varint_len(v: u64) -> u64 fails { Error } {
+    match octet.Codec.size<octet.Varint62>(v) {
+        .Ok(n) => n,
+        .Err(_) => fail Error.ProtocolError,
+    }
+}
+
+/// Appends an RFC 9000 Section 16 big-endian varint to `out`.
+pub fn write_varint(v: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let buf = [0u8; 8]
+    let n = match octet.Codec.write<octet.Varint62>(mut buf, v) {
+        .Ok(w) => w,
+        .Err(_) => fail Error.ProtocolError,
+    }
+    for i in 0u64..n {
+        out.push(buf[i])
+    }
+    n
+}
+
+/// Decodes an RFC 9000 Section 16 big-endian varint at `src[at..]`, returning `(value, next_offset)`.
+pub fn read_varint(src: [u8], at: u64) -> (u64, u64) fails { Error } {
+    if at >= src.len() {
+        fail Error.NeedMore
+    }
+    match octet.Varint62.read(src[at..src.len()]) {
+        .Ok((v, w)) => (v, at + w),
+        .Err(.NeedMore { .. }) => fail Error.NeedMore,
+        .Err(_) => fail Error.ProtocolError,
+    }
+}

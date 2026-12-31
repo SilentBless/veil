@@ -1,0 +1,219 @@
+namespace veil
+
+pub const MAX_IDLE_CONNECTIONS_PER_POOL: u64 = 32u64
+
+struct PoolState {
+    http1: Vec<Http1Transport> = Vec.new()
+    tls: Vec<TlsTransport> = Vec.new()
+    http3: Vec<Http3Transport> = Vec.new()
+    tickets: veil.tls.SessionCache = veil.tls.SessionCache.new()
+    ech_configs: Vec<(str, Vec<u8>)> = Vec.new()
+}
+
+/// Shareable tasks-safe connection, TLS ticket, and ECH `retry_configs` pool (`std.sync.Shared<std.sync.Mutex<PoolState>>`).
+pub linear struct ConnectionPool {
+    inner: std.sync.Shared<std.sync.Mutex<PoolState>>
+}
+
+pub fn ConnectionPool.new() -> ConnectionPool {
+    ConnectionPool {
+        inner: std.sync.Shared.new_mutex(PoolState {}),
+    }
+}
+
+pub fn ConnectionPool.share(pool: ConnectionPool) -> ConnectionPool {
+    ConnectionPool {
+        inner: pool.inner.share(),
+    }
+}
+
+pub fn ConnectionPool.close(move pool: ConnectionPool) needs { std.sys.Net, std.sys.Poll } {
+    let ConnectionPool { inner } = move pool
+    let unwrapped = std.sync.Shared.try_unwrap_mutex(move inner)
+    match move unwrapped {
+        .Ok(state) => {
+            for t in move state.http1 {
+                t.close()
+            }
+            for t in move state.tls {
+                t.close()
+            }
+            for t in move state.http3 {
+                t.close()
+            }
+            state.tickets.wipe()
+        },
+        .Err(still_shared) => {
+            std.sync.Shared.release_mutex(move still_shared)
+        },
+    }
+}
+
+pub fn pool_origin_key(origin: veil.http.Origin, proxy: Option<ProxyConfig>, ver: HttpVersion) -> str {
+    let v_tag = match ver {
+        .Auto => "auto",
+        .Http1 => "h1",
+        .Http2 => "h2",
+        .Http3 => "h3",
+    }
+    "${origin.serialize()}|${ProxyConfig.cache_key(proxy)}|${v_tag}"
+}
+
+pub fn ConnectionPool.take_http1(pool: ConnectionPool, key: str) -> Option<Http1Transport> {
+    std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        let i = st.http1.len()
+        let out: Option<Http1Transport> = .None
+        while i > 0u64 {
+            i -= 1u64
+            if st.http1[i].key == key {
+                if (try st.http1.swap_remove(i)) is .Ok(t) {
+                    out = .Some(move t)
+                    break
+                }
+            }
+        }
+        move out
+    }
+}
+
+pub fn ConnectionPool.put_http1(pool: ConnectionPool, move transport: Http1Transport) needs { std.sys.Net, std.sys.Poll } {
+    if !transport.reusable {
+        transport.close()
+        return
+    }
+    let overflow: Option<Http1Transport> = std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        if st.http1.len() >= MAX_IDLE_CONNECTIONS_PER_POOL {
+            .Some(move transport)
+        } else {
+            st.http1.push(move transport)
+            .None
+        }
+    }
+    if move overflow is .Some(extra) {
+        extra.close()
+    }
+}
+
+pub fn ConnectionPool.take_tls(pool: ConnectionPool, key: str) -> Option<TlsTransport> {
+    std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        let i = st.tls.len()
+        let out: Option<TlsTransport> = .None
+        while i > 0u64 {
+            i -= 1u64
+            if st.tls[i].key == key {
+                if (try st.tls.swap_remove(i)) is .Ok(t) {
+                    out = .Some(move t)
+                    break
+                }
+            }
+        }
+        move out
+    }
+}
+
+pub fn ConnectionPool.put_tls(pool: ConnectionPool, move transport: TlsTransport) needs { std.sys.Net, std.sys.Poll } {
+    if !transport.can_reuse() {
+        transport.close()
+        return
+    }
+    let overflow: Option<TlsTransport> = std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        if st.tls.len() >= MAX_IDLE_CONNECTIONS_PER_POOL {
+            .Some(move transport)
+        } else {
+            st.tls.push(move transport)
+            .None
+        }
+    }
+    if move overflow is .Some(extra) {
+        extra.close()
+    }
+}
+
+pub fn ConnectionPool.take_http3(pool: ConnectionPool, key: str) -> Option<Http3Transport> {
+    std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        let i = st.http3.len()
+        let out: Option<Http3Transport> = .None
+        while i > 0u64 {
+            i -= 1u64
+            if st.http3[i].key == key {
+                if (try st.http3.swap_remove(i)) is .Ok(t) {
+                    out = .Some(move t)
+                    break
+                }
+            }
+        }
+        move out
+    }
+}
+
+pub fn ConnectionPool.put_http3(pool: ConnectionPool, move transport: Http3Transport) needs { std.sys.Net, std.sys.Poll } {
+    if !transport.can_reuse() {
+        transport.close()
+        return
+    }
+    let overflow: Option<Http3Transport> = std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        if st.http3.len() >= MAX_IDLE_CONNECTIONS_PER_POOL {
+            .Some(move transport)
+        } else {
+            st.http3.push(move transport)
+            .None
+        }
+    }
+    if move overflow is .Some(extra) {
+        extra.close()
+    }
+}
+
+pub fn ConnectionPool.take_ticket(pool: ConnectionPool, host: str, now_ms: u64) -> Option<veil.tls.ResumptionTicket> {
+    std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        st.tickets.take(host, now_ms)
+    }
+}
+
+pub fn ConnectionPool.put_tickets(pool: ConnectionPool, host: str, tickets: [veil.tls.ResumptionTicket]) {
+    if tickets.len() == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        for i in 0u64..tickets.len() {
+            st.tickets.put(host, tickets[i])
+        }
+    }
+}
+
+pub fn ConnectionPool.ech_for_host(pool: ConnectionPool, host: str, default_ech: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let cached: Option<Vec<u8>> = std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        let found: Option<Vec<u8>> = .None
+        for i in 0u64..st.ech_configs.len() {
+            let (h, wire) = st.ech_configs[i]
+            if veil.http.ascii_eq_ignore_case_str(h, host) {
+                found = .Some(wire.clone())
+                break
+            }
+        }
+        move found
+    }
+    match move cached {
+        .Some(v) => .Some(v),
+        .None => default_ech,
+    }
+}
+
+pub fn ConnectionPool.put_ech_for_host(pool: ConnectionPool, host: str, ech_wire: Vec<u8>) {
+    std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        for i in 0u64..st.ech_configs.len() {
+            let (h, _) = st.ech_configs[i]
+            if veil.http.ascii_eq_ignore_case_str(h, host) {
+                st.ech_configs[i] = (host.clone(), ech_wire.clone())
+                return
+            }
+        }
+        st.ech_configs.push((host.clone(), ech_wire.clone()))
+    }
+}
+
+pub fn ConnectionPool.idle_count(pool: ConnectionPool) -> u64 {
+    std.sync.Shared.with_mutex(pool.inner) { mut st =>
+        st.http1.len() + st.tls.len() + st.http3.len()
+    }
+}

@@ -1,0 +1,391 @@
+namespace tests.tls
+
+fn deliver_to_server(
+    mut c: veil.tls.ClientConnection,
+    mut s: veil.tls.ServerConnection,
+) fails { veil.tls.Error } {
+    let wire = c.take_network_tx()
+    let at = 0u64
+    while at < wire.len() {
+        let end = if wire.len() - at > 17u64 {
+            at + 17u64
+        } else {
+            wire.len()
+        }
+        s.feed_network(wire[at..end])?
+        at = end
+    }
+}
+
+fn deliver_to_client(
+    mut c: veil.tls.ClientConnection,
+    mut s: veil.tls.ServerConnection,
+) fails { veil.tls.Error } {
+    let wire = s.take_network_tx()
+    let at = 0u64
+    while at < wire.len() {
+        let end = if wire.len() - at > 17u64 {
+            at + 17u64
+        } else {
+            wire.len()
+        }
+        c.feed_network(wire[at..end])?
+        at = end
+    }
+}
+
+fn connected_pair(
+    cfg: veil.tls.ClientConfig,
+    srv: veil.tls.ServerConfig,
+    seed: u8,
+) -> (veil.tls.ClientConnection, veil.tls.ServerConnection) fails { veil.tls.Error } {
+    let c = veil.tls.ClientConnection.connect(
+        cfg,
+        veil.tls.ClientRandomMaterial.from_seed([seed; 32]),
+    )?
+    let s = veil.tls.ServerConnection.accept(
+        srv,
+        veil.tls.ServerRandomMaterial.from_seed([seed; 32]),
+    )
+    for _ in 0u64..3u64 {
+        deliver_to_server(mut c, mut s)?
+        deliver_to_client(mut c, mut s)?
+    }
+    if !c.is_handshake_complete() || !s.is_handshake_complete() {
+        fail veil.tls.Error.InvalidState
+    }
+    (c, s)
+}
+
+priv fn count_compat_records(wire: [u8]) -> u64 fails { veil.tls.Error } {
+    let n = 0u64
+    let at = 0u64
+    while at < wire.len() {
+        let frame = veil.tls.parse_outer_record(wire[at..wire.len()], true)?
+        if frame.content_type == veil.tls.CONTENT_CHANGE_CIPHER_SPEC {
+            assert wire[at..(at + frame.consumed)].eq([20u8, 3u8, 3u8, 0u8, 1u8, 1u8])
+            n += 1u64
+        }
+        at += frame.consumed
+    }
+    n
+}
+
+test "browser TCP profiles carry 64 KiB in both directions across 17-byte reads" {
+    let msg: Vec<u8> = Vec.with_capacity(65536u64)
+    for i in 0u64..65536u64 {
+        msg.push((i % 251u64).to_u8())
+    }
+    for i in 0u64..3u64 {
+        let spec = if i == 0u64 {
+            veil.tls.ClientHelloSpec.chrome157()
+        } else if i == 1u64 {
+            veil.tls.ClientHelloSpec.safari26_4()
+        } else {
+            veil.tls.ClientHelloSpec.firefox162()
+        }
+        let group = if i == 0u64 {
+            veil.tls.NamedGroup.X25519MlKem768
+        } else {
+            veil.tls.NamedGroup.X25519
+        }
+        let alg = if i == 0u64 {
+            veil.pki.CertCompressionAlg.Brotli
+        } else {
+            veil.pki.CertCompressionAlg.Zlib
+        }
+        if i == 2u64 {
+            spec.record_size_limit = .Some(512u16)
+        }
+        let (cfg, srv) = engine_configs(spec, group, alg)?
+        let (c, s) = connected_pair(cfg, srv, 11u8)?
+        assert c.negotiated_alpn() == .Some("h2")
+        assert c.negotiated_suite() == s.negotiated_suite()
+        assert s.negotiated_alpn() == c.negotiated_alpn()
+        let .Some(obs) = s.observed_client_hello() else {
+            fail veil.tls.Error.InvalidState
+        }
+        assert obs.record_size_limit == spec.record_size_limit
+
+        c.write_app_data(msg)?
+        deliver_to_server(mut c, mut s)?
+        assert s.take_app_data().view_of().eq(msg)
+
+        s.write_app_data(msg)?
+        deliver_to_client(mut c, mut s)?
+        assert c.take_app_data().view_of().eq(msg)
+    }
+}
+
+test "TCP HelloRetryRequest emits 0x0301 on first ClientHello, 0x0303 on second, and one CCS per direction" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .Secp256r1,
+        .Zlib,
+    )?
+    let c = veil.tls.ClientConnection.connect(
+        cfg,
+        veil.tls.ClientRandomMaterial.from_seed([21u8; 32]),
+    )?
+    let s = veil.tls.ServerConnection.accept(
+        srv,
+        veil.tls.ServerRandomMaterial.from_seed([22u8; 32]),
+    )
+    let first_tx = c.take_network_tx()
+    let first_rec = veil.tls.parse_outer_record(first_tx, false)?
+    assert first_rec.legacy_version == veil.tls.LEGACY_TLS10_VERSION
+    s.feed_network(first_tx)?
+
+    let hrr = s.take_network_tx()
+    let f = veil.tls.parse_outer_record(hrr, false)?
+    assert f.content_type == veil.tls.CONTENT_HANDSHAKE
+    assert veil.tls.decode_server_hello(hrr[9..f.consumed])?.is_hello_retry_request()
+    c.feed_network(hrr)?
+
+    let second = c.take_network_tx()
+    let ccs_rec = veil.tls.parse_outer_record(second, false)?
+    assert ccs_rec.content_type == veil.tls.CONTENT_CHANGE_CIPHER_SPEC
+    let second_ch_rec = veil.tls.parse_outer_record(second[ccs_rec.consumed..second.len()], false)?
+    assert second_ch_rec.legacy_version == veil.tls.LEGACY_TLS12_VERSION
+    s.feed_network(second)?
+    let flight = s.take_network_tx()
+    c.feed_network(flight)?
+    let finished = c.take_network_tx()
+    s.feed_network(finished)?
+
+    assert count_compat_records(hrr)? == 1u64
+    assert count_compat_records(flight)? == 0u64
+    assert count_compat_records(second)? == 1u64
+    assert count_compat_records(finished)? == 0u64
+    assert c.is_handshake_complete()
+    assert s.is_handshake_complete()
+}
+
+test "TCP session cache resumes an authenticated connection" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    let (c, s) = connected_pair(cfg, srv, 3u8)?
+    assert !c.is_resumed()
+    assert !s.is_resumed()
+    s.issue_session_ticket(60u32)?
+    deliver_to_client(mut c, mut s)?
+
+    let cache = veil.tls.SessionCache.new()
+    let tickets = c.take_new_tickets()
+    assert tickets.len() == 1u64
+    assert c.take_new_tickets().len() == 0u64
+    cache.put("localhost", tickets[0])
+    cfg.now_ms += 10u64
+    cfg.resumption = cache.take("localhost", cfg.now_ms)
+
+    let (next, peer) = connected_pair(cfg, srv, 4u8)?
+    assert next.is_resumed()
+    assert peer.is_resumed()
+    next.write_app_data([4u8])?
+    deliver_to_server(mut next, mut peer)?
+    assert peer.take_app_data().view_of().eq([4u8])
+}
+
+test "TCP mutual TLS requires a trusted client certificate" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    cfg.client_cert_chain = srv.cert_chain.clone()
+    cfg.client_signing_key = .Some(srv.signing_key)
+    srv.client_ca_roots = .Some(cfg.roots.clone())
+
+    let (c, s) = connected_pair(cfg, srv, 5u8)?
+    assert c.is_handshake_complete()
+    assert s.is_handshake_complete()
+
+    srv.client_ca_roots = .Some(veil.pki.TrustStore.new())
+    let untrusted = try connected_pair(cfg, srv, 6u8)
+    assert untrusted is .Err(veil.tls.Error.Pki { kind: .UntrustedIssuer })
+}
+
+test "TCP key update requests in both directions preserve data and clean shutdown" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    let (c, s) = connected_pair(cfg, srv, 7u8)?
+
+    c.send_key_update(true)?
+    s.send_key_update(true)?
+    deliver_to_server(mut c, mut s)?
+    deliver_to_client(mut c, mut s)?
+
+    c.write_app_data([1u8])?
+    deliver_to_server(mut c, mut s)?
+    assert s.take_app_data().view_of().eq([1u8])
+
+    s.write_app_data([2u8])?
+    s.send_close_notify()?
+    deliver_to_client(mut c, mut s)?
+    assert c.take_app_data().view_of().eq([2u8])
+    assert c.is_peer_closed()
+
+    c.send_close_notify()?
+    deliver_to_server(mut c, mut s)?
+    assert s.is_peer_closed()
+    assert (try s.write_app_data([3u8])) is .Err(veil.tls.Error.InvalidState)
+}
+
+test "TCP key changes require a record boundary even before an incomplete header" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    let c_seed = [31u8; 32]
+    let s_seed = [32u8; 32]
+
+    // Derive matching server handshake/application secrets via the public Engine API.
+    let (eng_c, first) = veil.tls.ClientEngine.start(
+        cfg,
+        veil.tls.ClientRandomMaterial.from_seed(c_seed),
+    )?
+    let eng_s = veil.tls.ServerEngine.new(
+        srv,
+        veil.tls.ServerRandomMaterial.from_seed(s_seed),
+    )
+    let eng_flight = eng_s.feed(.Initial, first.tx[0].bytes)?
+    let .Some((_, s_hs_secret)) = eng_flight.tx_secret else {
+        fail veil.tls.Error.InvalidState
+    }
+    let hs_reader = veil.tls.RecordCipher.from_secret(s_hs_secret, 16385u64)?
+    let (_, eng_server_done) = finish_engine_pair(mut eng_c, mut eng_s, eng_flight)?
+    let .Some((_, s_app_secret)) = eng_server_done.tx_secret else {
+        fail veil.tls.Error.InvalidState
+    }
+    let app_writer = veil.tls.RecordCipher.from_secret(s_app_secret, 16385u64)?
+
+    let c = veil.tls.ClientConnection.connect(
+        cfg,
+        veil.tls.ClientRandomMaterial.from_seed(c_seed),
+    )?
+    let s = veil.tls.ServerConnection.accept(
+        srv,
+        veil.tls.ServerRandomMaterial.from_seed(s_seed),
+    )
+    deliver_to_server(mut c, mut s)?
+
+    let flight = s.take_network_tx()
+    let at = 0u64
+    while at < flight.len() {
+        let f = veil.tls.parse_outer_record(flight[at..flight.len()], true)?
+        let end = at + f.consumed
+        if f.content_type == veil.tls.CONTENT_APPLICATION_DATA {
+            let hdr = [
+                flight[at],
+                flight[at + 1u64],
+                flight[at + 2u64],
+                flight[at + 3u64],
+                flight[at + 4u64],
+            ]
+            if end == flight.len() {
+                let writer = hs_reader.clone()
+                let (kind, msg) = hs_reader.open_record(hdr, flight[(at + 5u64)..end])?
+                assert msg[0] == veil.tls.HS_FINISHED
+                msg.push(veil.tls.HS_NEW_SESSION_TICKET)
+                let bad: Vec<u8> = Vec.new()
+                writer.seal_record(kind, msg, 0u64, mut bad)?
+                let other = c.clone()
+                let res = try other.feed_network(bad)
+                assert res is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+            } else {
+                let _ = hs_reader.open_record(hdr, flight[(at + 5u64)..end])?
+            }
+        }
+        c.feed_network(flight[at..end])?
+        at = end
+    }
+    deliver_to_server(mut c, mut s)?
+
+    let wire: Vec<u8> = Vec.new()
+    app_writer.seal_record(
+        veil.tls.CONTENT_HANDSHAKE,
+        [24u8, 0u8, 0u8, 1u8, 0u8, 4u8],
+        0u64,
+        mut wire,
+    )?
+    let trailing = try c.feed_network(wire)
+    assert trailing is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+}
+
+test "TCP counts empty records and key updates until application progress" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    for mode in 0u64..2u64 {
+        let (c, s) = connected_pair(cfg, srv, 8u8)?
+        let empty: Vec<u8> = Vec.new()
+        for pass in 0u64..2u64 {
+            for _ in 0u64..32u64 {
+                if mode == 0u64 {
+                    c.write_app_data(empty)?
+                } else {
+                    c.send_key_update(false)?
+                }
+            }
+            deliver_to_server(mut c, mut s)?
+            if pass == 0u64 {
+                c.write_app_data([1u8])?
+                deliver_to_server(mut c, mut s)?
+            }
+        }
+        if mode == 0u64 {
+            c.write_app_data(empty)?
+        } else {
+            c.send_key_update(false)?
+        }
+        let flood = try s.feed_network(c.take_network_tx())
+        assert flood is .Err(veil.tls.Error.FloodDetected)
+    }
+}
+
+test "TCP rejects invalid and late CCS, peer alerts and damaged ciphertext" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    let s = veil.tls.ServerConnection.accept(
+        srv,
+        veil.tls.ServerRandomMaterial.from_seed([9u8; 32]),
+    )
+
+    let malformed = s.clone()
+    let bad_ccs = try malformed.feed_network([20u8, 3u8, 3u8, 0u8, 1u8, 2u8])
+    assert bad_ccs is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+
+    let alerted = s.clone()
+    let peer_alert = try alerted.feed_network([21u8, 3u8, 3u8, 0u8, 2u8, 2u8, 40u8])
+    assert peer_alert is .Err(veil.tls.Error.PeerAlert { alert: .HandshakeFailure })
+
+    let ccs = [20u8, 3u8, 3u8, 0u8, 1u8, 1u8]
+    for _ in 0u64..32u64 {
+        s.feed_network(ccs)?
+    }
+    assert (try s.feed_network(ccs)) is .Err(veil.tls.Error.FloodDetected)
+
+    let (c, peer) = connected_pair(cfg, srv, 10u8)?
+    let late = peer.clone()
+    let late_res = try late.feed_network(ccs)
+    assert late_res is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+
+    c.write_app_data([42u8])?
+    let wire = c.take_network_tx()
+    wire[5] ^= 1u8
+    let bad_mac = try peer.feed_network(wire)
+    assert bad_mac is .Err(veil.tls.Error.ProtocolAlert { alert: .BadRecordMac })
+    assert (try peer.write_app_data([1u8])) is .Err(veil.tls.Error.InvalidState)
+}

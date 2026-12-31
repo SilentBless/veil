@@ -1,0 +1,353 @@
+namespace veil.quic
+
+priv const PACKET_REORDER_THRESHOLD: u64 = 3u64
+priv const MAX_PTO_EXPONENT: u64 = 63u64
+
+pub struct SentPacketRecord {
+    pub pn: u64
+    pub time_sent_ns: u64
+    pub bytes: u64
+    pub ack_eliciting: bool
+    pub in_flight: bool
+    pub frames: Vec<Frame>
+}
+
+// Resolve send order, not ACK arrival order, when testing a persistent congestion period.
+@derive(Copy)
+priv enum Delivery {
+    Pending
+    Lost
+    Acked
+}
+
+@derive(Copy)
+priv struct DeliveryMark {
+    pn: u64
+    sent: u64
+    eligible: bool
+    state: Delivery
+}
+
+struct SentSpace {
+    sent: Vec<SentPacketRecord>
+    delivery: Vec<DeliveryMark>
+    period_start: Option<u64>
+    largest_sent: Option<u64>
+    largest_acked: Option<u64>
+    last_eliciting: u64
+    discarded: bool
+}
+
+pub struct LossManager {
+    pub rtt: RttEstimator
+    pub cc: CongestionController
+    pub pto_count: u64
+    pub handshake_confirmed: bool
+    spaces: Vec<SentSpace>
+}
+
+pub fn LossManager.new(max_datagram_size: u64) -> LossManager {
+    let spaces: Vec<SentSpace> = Vec.new()
+    for _ in 0u64..PACKET_SPACE_COUNT {
+        spaces.push(SentSpace {
+            sent: Vec.new(),
+            delivery: Vec.new(),
+            period_start: .None,
+            largest_sent: .None,
+            largest_acked: .None,
+            last_eliciting: 0u64,
+            discarded: false,
+        })
+    }
+    LossManager {
+        rtt: RttEstimator.new(),
+        cc: CongestionController.new(max_datagram_size),
+        pto_count: 0u64,
+        handshake_confirmed: false,
+        spaces: move spaces,
+    }
+}
+
+pub fn LossManager.on_packet_sent(mut m: LossManager, space: PacketNumberSpace, move packet: SentPacketRecord) -> () fails { Error } {
+    let i = space_index(space)
+    if packet.pn > VARINT_MAX || m.spaces[i].discarded {
+        fail Error.InvalidState
+    }
+    if m.spaces[i].largest_sent is .Some(prev) {
+        if packet.pn <= prev {
+            fail Error.InvalidState
+        }
+    }
+    if packet.in_flight {
+        m.cc.on_packet_sent(packet.bytes)
+        if packet.ack_eliciting {
+            m.spaces[i].last_eliciting = packet.time_sent_ns
+        }
+    }
+    m.spaces[i].largest_sent = .Some(packet.pn)
+    m.spaces[i].delivery.push(DeliveryMark {
+        pn: packet.pn,
+        sent: packet.time_sent_ns,
+        eligible: packet.ack_eliciting && m.rtt.sampled,
+        state: .Pending,
+    })
+    m.spaces[i].sent.push(move packet)
+}
+
+priv fn mark_delivery(mut s: SentSpace, pn: u64, state: Delivery) {
+    let lo = 0u64
+    let hi = s.delivery.len()
+    loop {
+        if lo == hi {
+            break
+        }
+        let mid = lo + (hi - lo) / 2u64
+        if s.delivery[mid].pn < pn {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < s.delivery.len() && s.delivery[lo].pn == pn {
+        s.delivery[lo].state = state
+    }
+}
+
+priv fn persistent_period(mut s: SentSpace, rtt: RttEstimator) -> bool {
+    let pto = time_sum(rtt.pto_base_ns(), rtt.max_ack_delay_ns)
+    let threshold = time_sum(pto, time_sum(pto, pto))
+    let n = 0u64
+    let persistent = false
+    loop {
+        if n == s.delivery.len() || s.delivery[n].state is .Pending {
+            break
+        }
+        if s.delivery[n].state is .Acked {
+            s.period_start = .None
+        } else if s.delivery[n].eligible {
+            let time = s.delivery[n].sent
+            if s.period_start is .Some(start) {
+                if time >= start && time - start >= threshold {
+                    persistent = true
+                }
+            } else {
+                s.period_start = .Some(time)
+            }
+        }
+        n += 1u64
+    }
+    if n == s.delivery.len() {
+        s.delivery.clear()
+    } else if n != 0u64 {
+        s.delivery = s.delivery[n..].to_vec()
+    }
+    persistent
+}
+
+priv fn loss_delay(r: RttEstimator) -> u64 {
+    let base = std.num.max(r.latest_ns, r.smoothed_ns)
+    std.num.max(GRANULARITY_NS, time_sum(base, base / 8u64))
+}
+
+pub fn LossManager.detect_lost(mut m: LossManager, space: PacketNumberSpace, now_ns: u64) -> Vec<SentPacketRecord> fails { Error } {
+    let i = space_index(space)
+    let lost: Vec<SentPacketRecord> = Vec.new()
+    let .Some(high) = m.spaces[i].largest_acked else {
+        return lost
+    }
+    let delay = loss_delay(m.rtt)
+    let j = 0u64
+    loop {
+        if j == m.spaces[i].sent.len() {
+            break
+        }
+        let pn = m.spaces[i].sent[j].pn
+        if pn < high && (high - pn >= PACKET_REORDER_THRESHOLD || now_ns >= time_sum(m.spaces[i].sent[j].time_sent_ns, delay)) {
+            let p = try {
+                m.spaces[i].sent.swap_remove(j)?
+            } catch {
+                _ => fail Error.InvalidState,
+            }
+            if p.in_flight {
+                m.cc.on_packets_lost(p.bytes, p.time_sent_ns, now_ns)
+            }
+            mark_delivery(mut m.spaces[i], p.pn, .Lost)
+            lost.push(move p)
+        } else {
+            j += 1u64
+        }
+    }
+    if persistent_period(mut m.spaces[i], m.rtt) {
+        m.cc.cwnd = MIN_WINDOW_PACKETS * m.cc.mss
+        m.cc.avoidance_credit = 0u64
+    }
+    lost
+}
+
+priv fn acknowledged(ranges: [AckRange], pn: u64) -> bool {
+    let lo = 0u64
+    let hi = ranges.len()
+    loop {
+        if lo == hi {
+            return false
+        }
+        let mid = lo + (hi - lo) / 2u64
+        if pn > ranges[mid].largest {
+            hi = mid
+        } else if pn < ranges[mid].smallest {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+}
+
+pub fn LossManager.on_ack_received(
+    mut m: LossManager,
+    space: PacketNumberSpace,
+    ranges: [AckRange],
+    ack_delay_ns: u64,
+    now_ns: u64,
+) -> Vec<SentPacketRecord> fails { Error } {
+    let i = space_index(space)
+    if ranges.len() == 0u64 || m.spaces[i].discarded {
+        fail Error.InvalidState
+    }
+    let high = ranges[0].largest
+    let .Some(sent) = m.spaces[i].largest_sent else {
+        fail Error.Transport { kind: .ProtocolViolation }
+    }
+    if high > sent {
+        fail Error.Transport { kind: .ProtocolViolation }
+    }
+    for j in 0u64..ranges.len() {
+        if ranges[j].largest < ranges[j].smallest || (j > 0u64 && ranges[j].largest >= ranges[j - 1u64].smallest) {
+            fail Error.Transport { kind: .FrameEncodingError }
+        }
+    }
+    let sample: Option<u64> = .None
+    let eliciting = false
+    let newly_acked: Vec<SentPacketRecord> = Vec.new()
+    let j = 0u64
+    loop {
+        if j == m.spaces[i].sent.len() {
+            break
+        }
+        if acknowledged(ranges, m.spaces[i].sent[j].pn) {
+            let p = try {
+                m.spaces[i].sent.swap_remove(j)?
+            } catch {
+                _ => fail Error.InvalidState,
+            }
+            if p.pn == high && now_ns >= p.time_sent_ns {
+                sample = .Some(now_ns - p.time_sent_ns)
+            }
+            eliciting = eliciting || p.ack_eliciting
+            mark_delivery(mut m.spaces[i], p.pn, .Acked)
+            newly_acked.push(move p)
+        } else {
+            j += 1u64
+        }
+    }
+    m.spaces[i].largest_acked = .Some(std.num.max(high, m.spaces[i].largest_acked ?? 0u64))
+    if eliciting {
+        if sample is .Some(ns) {
+            let delay = if space == .AppSpace { ack_delay_ns } else { 0u64 }
+            m.rtt.update(ns, delay, m.handshake_confirmed)
+        }
+        m.pto_count = 0u64
+    }
+    let lost = m.detect_lost(space, now_ns)?
+    for p in newly_acked.view_of() {
+        if p.in_flight {
+            m.cc.on_packets_acked(p.bytes, p.time_sent_ns)
+        }
+    }
+    lost
+}
+
+pub fn LossManager.drop_space(mut m: LossManager, space: PacketNumberSpace) {
+    let i = space_index(space)
+    for p in m.spaces[i].sent.view_of() {
+        if p.in_flight {
+            m.cc.bytes_in_flight -= p.bytes
+        }
+    }
+    m.spaces[i].sent.clear()
+    m.spaces[i].delivery.clear()
+    m.spaces[i].discarded = true
+    m.pto_count = 0u64
+}
+
+pub fn LossManager.next_loss_deadline_ns(m: LossManager) -> Option<(PacketNumberSpace, u64)> {
+    let best: Option<(PacketNumberSpace, u64)> = .None
+    let delay = loss_delay(m.rtt)
+    for i in 0u64..PACKET_SPACE_COUNT {
+        let .Some(high) = m.spaces[i].largest_acked else {
+            continue
+        }
+        for p in m.spaces[i].sent.view_of() {
+            if p.pn >= high {
+                continue
+            }
+            let deadline = time_sum(p.time_sent_ns, delay)
+            match best {
+                .Some((_, prev)) => {
+                    if deadline < prev {
+                        best = .Some((space_name(i), deadline))
+                    }
+                },
+                .None => {
+                    best = .Some((space_name(i), deadline))
+                },
+            }
+        }
+    }
+    best
+}
+
+pub fn LossManager.next_pto_deadline_ns(m: LossManager) -> Option<(PacketNumberSpace, u64)> {
+    let result: Option<(PacketNumberSpace, u64)> = .None
+    for i in 0u64..PACKET_SPACE_COUNT {
+        if i == 2u64 && !m.handshake_confirmed {
+            continue
+        }
+        let outstanding = for p in m.spaces[i].sent.view_of() {
+            if p.in_flight && p.ack_eliciting {
+                break true
+            }
+        } else {
+            false
+        }
+        if !outstanding {
+            continue
+        }
+        let base = m.rtt.pto_base_ns()
+        if i == 2u64 {
+            base = time_sum(base, m.rtt.max_ack_delay_ns)
+        }
+        let span = if base > (std.u64.MAX >> m.pto_count) {
+            std.u64.MAX
+        } else {
+            base << m.pto_count
+        }
+        let deadline = time_sum(m.spaces[i].last_eliciting, span)
+        match result {
+            .Some((_, prev)) => {
+                if deadline < prev {
+                    result = .Some((space_name(i), deadline))
+                }
+            },
+            .None => {
+                result = .Some((space_name(i), deadline))
+            },
+        }
+    }
+    result
+}
+
+pub fn LossManager.on_pto_expired(mut m: LossManager) {
+    if m.pto_count < MAX_PTO_EXPONENT {
+        m.pto_count += 1u64
+    }
+}

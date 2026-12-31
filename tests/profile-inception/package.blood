@@ -1,0 +1,15 @@
+Package {
+    name: "tests.inception"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Net, .Clock, .Random, .Fs, .Stdio, .Env, .Scheduler]
+    test_deps: [
+        Dep { name: "veil.pki", caps: [] }
+        Dep { name: "veil.tls", caps: [] }
+        Dep { name: "veil.quic", caps: [] }
+        Dep { name: "veil.http", caps: [] }
+        Dep { name: "veil.browser", caps: [] }
+        Dep { name: "veil", caps: [.Net, .Clock, .Random, .Fs] }
+        Dep { name: "veil.inception", caps: [.Net, .Clock, .Random, .Fs, .Stdio, .Env] }
+    ]
+}

@@ -1,0 +1,39 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "brotli"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:c9bfaf604970bd77943cb8ca4060b33ce94ffdf8f4a462d05bc73d8329276c07"
+      path: "pkg/brotli"
+    }
+    LockedDep {
+      name: "octet"
+      url: "https://github.com/SilentBless/octet.git"
+      version: "0.3.0"
+      commit: "66530f3a530d5db9c978a217bc1855706bb0b0c1"
+      hash: "blake3:61b7778eada329b0205172c09a6e089d371f8f838194736443f0e9a94f07d912"
+      path: "pkg/octet"
+    }
+    LockedDep {
+      name: "signet"
+      url: "https://github.com/SilentBless/signet.git"
+      version: "0.1.0"
+      commit: "ec7c5b5ed5abd6f657cb138ca35986f699c798c5"
+      hash: "blake3:4ca7ec0a2ee6ebf2f3b53c4efd554c3b0c523ed1cff8f1454aad22b7f19b8098"
+      path: "pkg/signet"
+    }
+    LockedDep {
+      name: "signet_sys"
+      url: "https://github.com/SilentBless/signet.git"
+      version: "0.1.0"
+      commit: "ec7c5b5ed5abd6f657cb138ca35986f699c798c5"
+      hash: "blake3:a853f715bf832d5501076dc6d5c67ad4ac65695551b776854c3290d7728358ca"
+      path: "pkg/signet_sys"
+      deps: ["signet"]
+      caps: [.Random]
+    }
+  ]
+}

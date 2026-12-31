@@ -1,0 +1,302 @@
+namespace veil
+
+/// Stateful browser tab (`Session`) tracking document navigation history (`Referer` + `Referrer-Policy`),
+/// `Origin`, `Sec-Fetch-{Site,Mode,Dest,User}`, `Accept-CH` client hints, `Alt-Svc` HTTP/3 discovery,
+/// and live `CookieStore` synchronization over a shared or standalone `ConnectionPool`.
+pub linear struct Session {
+    settings: ClientSettings
+    roots: veil.pki.TrustStore
+    pool: ConnectionPool
+    cookies: CookieStore
+    ctx: veil.browser.Context
+}
+
+fn Session.from_client(c: Client, move cookies: CookieStore) -> Session {
+    let ctx = veil.browser.Context.new(c.settings.profile)
+    Session {
+        settings: c.settings.clone(),
+        roots: c.roots.clone(),
+        pool: c.pool.share(),
+        cookies: move cookies,
+        ctx: move ctx,
+    }
+}
+
+pub fn Session.chrome() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.chrome(), roots)
+}
+
+pub fn Session.chrome157() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.chrome157(), roots)
+}
+
+pub fn Session.chrome154() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.chrome154(), roots)
+}
+
+pub fn Session.chrome151() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.chrome151(), roots)
+}
+
+pub fn Session.firefox() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.firefox(), roots)
+}
+
+pub fn Session.firefox162() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.firefox162(), roots)
+}
+
+pub fn Session.firefox155() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.firefox155(), roots)
+}
+
+pub fn Session.firefox154() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.firefox154(), roots)
+}
+
+pub fn Session.safari() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.safari(), roots)
+}
+
+pub fn Session.safari27_3() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.safari27_3(), roots)
+}
+
+pub fn Session.safari26() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.safari26(), roots)
+}
+
+pub fn Session.safari26_4() -> Session needs { std.sys.TlsRoots } fails { Error } {
+    let roots = load_system_roots()?
+    Session.with_roots(veil.browser.Profile.safari26_4(), roots)
+}
+
+pub fn Session.from_profile_json(
+    json_text: str,
+    roots: veil.pki.TrustStore,
+) -> Session fails { Error } {
+    let profile = try {
+        veil.browser.Profile.from_json(json_text)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    Session.with_roots(profile, roots)
+}
+
+pub fn Session.with_roots(
+    profile: veil.browser.Profile,
+    roots: veil.pki.TrustStore,
+) -> Session {
+    let settings = ClientSettings {
+        profile: profile.clone(),
+        roots: .Some(roots.clone()),
+    }
+    Session {
+        settings,
+        roots: roots.clone(),
+        pool: ConnectionPool.new(),
+        cookies: CookieStore.new(),
+        ctx: veil.browser.Context.new(profile),
+    }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll } {
+    let Session { settings: _, roots: _, pool, cookies, ctx: _ } = move s
+    pool.close()
+    cookies.close()
+}
+
+pub fn Session.cookies(s: Session) -> CookieStore {
+    s.cookies.share()
+}
+
+pub fn Session.current_url(s: Session) -> Option<str> {
+    match s.ctx.current_document {
+        .Some(u) => .Some(u.serialize()),
+        .None => .None,
+    }
+}
+
+pub fn Session.set_cookie(
+    s: Session,
+    scope: veil.browser.CookieScope,
+    name: str,
+    value: str,
+) -> () fails { Error } {
+    s.cookies.set(scope, name, value)?
+}
+
+pub fn Session.cookie_value(
+    s: Session,
+    url: str,
+    name: str,
+) -> Option<str> needs { std.sys.Clock } fails { Error } {
+    s.cookies.get(url, name)?
+}
+
+pub fn Session.export_cookies_json(s: Session) -> str {
+    s.cookies.to_json()
+}
+
+pub fn Session.send(
+    mut s: Session,
+    req: Request,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    let timeout_ns = req.timeout_ns ?? s.settings.timeout_ns
+    let deadline_ns = std.u64.saturating_add(mono_now_ns(), timeout_ns)
+    let desired_ver = if req.version == .Auto {
+        s.settings.default_version
+    } else {
+        req.version
+    }
+    let follow = req.follow_redirects ?? s.settings.follow_redirects
+
+    let cur_method = req.method
+    let cur_url = try {
+        veil.http.Url.parse(req.url)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    let cur_headers = req.headers.clone()
+    let cur_body = req.body.clone()
+    let cur_intent = req.intent
+    let cur_activation = req.activation
+    if cur_intent == .SameOriginFetch {
+        if s.ctx.current_document is .Some(doc) {
+            if !doc.origin().eq(cur_url.origin()) {
+                cur_intent = .CrossOriginFetch
+            }
+        }
+    }
+
+    let hops = 0u64
+    loop {
+        let now_unix = wall_unix_sec()
+        // Synchronize shared CookieStore snapshot into the tab's context before building headers.
+        s.ctx.cookies = s.cookies.snapshot_jar()
+        let alt_h3 = s.ctx.alt_svc_h3_port(cur_url.origin(), now_unix)
+        let raw = execute_single_hop(
+            s.settings,
+            s.roots,
+            s.pool,
+            cur_url,
+            desired_ver,
+            alt_h3,
+            mut s.ctx,
+            cur_method,
+            cur_intent,
+            cur_activation,
+            cur_headers,
+            cur_body.view_of(),
+            now_unix,
+            deadline_ns,
+        )?
+
+        // Persist newly received Set-Cookie headers back to the shared CookieStore and update tab navigation state.
+        s.cookies.ingest_response_cookies(cur_url, raw.head, now_unix)
+        s.ctx.observe_response(cur_url, cur_intent, raw.head, now_unix)
+
+        if follow {
+            let next_hop = try {
+                s.ctx.plan_redirect(
+                    cur_method,
+                    cur_url,
+                    cur_headers,
+                    cur_body.view_of(),
+                    raw.head,
+                )?
+            } catch {
+                e => fail Error.from_http(e),
+            }
+            if move next_hop is .Some((next_m, next_u, next_h, next_b)) {
+                hops += 1u64
+                if hops > s.settings.max_redirects {
+                    fail Error.redirect_limit()
+                }
+                if cur_intent == .SameOriginFetch && !cur_url.origin().eq(next_u.origin()) {
+                    cur_intent = .CrossOriginFetch
+                }
+                cur_method = next_m
+                cur_url = move next_u
+                cur_headers = move next_h
+                cur_body = move next_b
+                continue
+            }
+        }
+
+        let final_body = if s.settings.auto_decompress && cur_method != .Head {
+            try {
+                veil.http.decode_body_auto(
+                    raw.head.headers,
+                    raw.body.view_of(),
+                    s.settings.max_body_bytes,
+                )?
+            } catch {
+                e => fail Error.from_http(e),
+            }
+        } else {
+            move raw.body
+        }
+
+        return Response {
+            status: raw.head.status,
+            version: raw.version,
+            headers: raw.head.headers,
+            body: move final_body,
+            final_url: cur_url.serialize(),
+            resumed_tls: raw.resumed_tls,
+            ech_accepted: raw.ech_accepted,
+        }
+    }
+}
+
+/// Top-level user-activated browser document navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-User: ?1`, updates `Referer` & `Origin`).
+pub fn Session.navigate(
+    mut s: Session,
+    url: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    s.send(Request.navigate(url))?
+}
+
+pub fn Session.get(
+    mut s: Session,
+    url: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    s.send(Request.get(url))?
+}
+
+pub fn Session.post_json_text(
+    mut s: Session,
+    url: str,
+    json_body: str,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    s.send(Request.post(url).json_text(json_body)?)?
+}
+
+pub fn Session.post_json<T: std.Json>(
+    mut s: Session,
+    url: str,
+    value: T,
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    s.send(Request.post(url).json<T>(value)?)?
+}
+
+pub fn Session.submit_form(
+    mut s: Session,
+    url: str,
+    fields: [(str, str)],
+) -> Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Error } {
+    let req = Request.post(url).form(fields)?.intent(.FormSubmit).activation(.User)
+    s.send(req)?
+}

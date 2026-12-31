@@ -1,0 +1,661 @@
+namespace veil.inception
+
+priv const POLL_TOKEN_TCP_LISTENER: u64 = 1u64
+priv const POLL_TOKEN_UDP_LISTENER: u64 = 2u64
+priv const POLL_TOKEN_CLIENT_BASE: u64 = 100u64
+priv const MAX_ACTIVE_SESSIONS: u64 = 64u64
+priv const TCP_RECV_BUFFER_BYTES: u64 = 32768u64
+priv const UDP_RECV_BUFFER_BYTES: u64 = 2048u64
+priv const H1_MAX_REQ_HEADERS_BYTES: u64 = 65536u64
+priv const H1_MAX_REQ_BODY_BYTES: u64 = 1048576u64
+priv const QUIC_STREAM_RECV_CHUNK_BYTES: u64 = 262144u64
+priv const SERVER_QUIC_CID_LEN: u64 = 8u64
+
+priv struct TcpSession {
+    raw_fd: i32
+    sid: str
+    tls: veil.tls.ServerConnection
+    h2: Option<veil.http.Http2Connection> = .None
+    h1_rx: Vec<u8> = Vec.new()
+    pending_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx_offset: u64 = 0u64
+    closed: bool = false
+}
+
+priv struct QuicSession {
+    peer_addr: std.sys.SocketAddr
+    local_cid: veil.quic.ConnectionId
+    sid: str
+    quic: veil.quic.Connection
+    h3: veil.http.Http3Connection
+    opened_uni_streams: u64 = 0u64
+    closed: bool = false
+}
+
+pub struct InceptionServer {
+    cfg: InceptionConfig
+    tcp_listener_fd: i32
+    udp_fd: i32
+    bound_port: u16
+    poller: std.sys.Poller
+    tcp_sessions: Vec<TcpSession> = Vec.new()
+    quic_sessions: Vec<QuicSession> = Vec.new()
+    captures: CaptureBook = CaptureBook {}
+}
+
+priv fn is_nonblocking_retry(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
+    if raw_fd >= 0i32 {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn TcpSession.queue_and_flush_tx(mut ts: TcpSession, data: [u8]) needs { std.sys.Net } {
+    for b in data {
+        ts.pending_tx.push_byte(b)
+    }
+    while ts.tx_offset < ts.pending_tx.len() {
+        let f = std.os.from_raw(ts.raw_fd)
+        let res = try std.sys.Net.send_from(f, ts.pending_tx, ts.tx_offset)
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                ts.tx_offset += n
+            },
+            .Err(err) => {
+                if !is_nonblocking_retry(err) {
+                    ts.closed = true
+                }
+                break
+            },
+        }
+    }
+    if ts.tx_offset >= ts.pending_tx.len() {
+        ts.pending_tx.consume(ts.pending_tx.len())
+        ts.tx_offset = 0u64
+    }
+}
+
+pub fn InceptionServer.bind(
+    cfg: InceptionConfig,
+) -> InceptionServer needs { std.sys.Net, std.sys.Poll } fails { veil.Error } {
+    let listener = try {
+        std.sys.Net.listen(cfg.bind_addr, std.sys.ListenOptions {})?
+    } catch {
+        _ => fail veil.Error.io("failed to bind TCP listener"),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let port_res = try std.sys.Net.local_port(listener)
+    let tcp_fd = std.os.into_raw(move listener)
+    if !nb_ok {
+        close_raw_fd(tcp_fd)
+        fail veil.Error.io("failed to set listener non-blocking")
+    }
+    let port = match port_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            close_raw_fd(tcp_fd)
+            fail veil.Error.io("failed to inspect bound TCP port")
+        },
+    }
+
+    let udp_fd = -1i32
+    if cfg.enable_h3_udp {
+        let udp_addr = cfg.bind_addr.with_port(port)
+        let u = try {
+            std.sys.bind_udp(udp_addr)?
+        } catch {
+            _ => {
+                close_raw_fd(tcp_fd)
+                fail veil.Error.io("failed to bind UDP QUIC listener on port ${port}")
+            },
+        }
+        let u_nb = try {
+            std.sys.Net.set_nonblocking(u, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        udp_fd = std.os.into_raw(move u)
+        if !u_nb {
+            close_raw_fd(udp_fd)
+            close_raw_fd(tcp_fd)
+            fail veil.Error.io("failed to set UDP QUIC socket non-blocking")
+        }
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => {
+            close_raw_fd(udp_fd)
+            close_raw_fd(tcp_fd)
+            fail veil.Error.io("failed to open poller")
+        },
+    }
+    let reg_tcp = try {
+        std.sys.Poll.register(
+            mut poller,
+            tcp_fd,
+            std.sys.Token { raw: POLL_TOKEN_TCP_LISTENER },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_tcp {
+        std.sys.Poll.close(mut poller) ?? ()
+        close_raw_fd(udp_fd)
+        close_raw_fd(tcp_fd)
+        fail veil.Error.io("failed to register TCP listener in poller")
+    }
+    if udp_fd >= 0i32 {
+        let reg_udp = try {
+            std.sys.Poll.register(
+                mut poller,
+                udp_fd,
+                std.sys.Token { raw: POLL_TOKEN_UDP_LISTENER },
+                std.sys.Interest.of(.Readable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !reg_udp {
+            std.sys.Poll.close(mut poller) ?? ()
+            close_raw_fd(udp_fd)
+            close_raw_fd(tcp_fd)
+            fail veil.Error.io("failed to register UDP listener in poller")
+        }
+    }
+
+    let book = CaptureBook {}
+    let _ = book.slot_for(cfg.profile_name, "default")
+    InceptionServer {
+        cfg: cfg.clone(),
+        tcp_listener_fd: tcp_fd,
+        udp_fd,
+        bound_port: port,
+        poller: move poller,
+        captures: move book,
+    }
+}
+
+pub fn InceptionServer.local_port(s: InceptionServer) -> u16 {
+    s.bound_port
+}
+
+pub fn InceptionServer.capture_revision(s: InceptionServer) -> u64 {
+    s.captures.revision
+}
+
+pub fn InceptionServer.is_complete(s: InceptionServer) -> bool {
+    if s.captures.slots.len() == 0u64 {
+        return false
+    }
+    s.captures.slots[s.captures.latest].state.is_complete()
+}
+
+pub fn InceptionServer.report(s: InceptionServer) -> CapturedReport {
+    s.captures.slots[s.captures.latest].state.build_report()
+}
+
+pub fn InceptionServer.close(mut s: InceptionServer) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..s.tcp_sessions.len() {
+        s.tcp_sessions[i].tls.wipe()
+        close_raw_fd(s.tcp_sessions[i].raw_fd)
+    }
+    s.tcp_sessions.clear()
+    for i in 0u64..s.quic_sessions.len() {
+        s.quic_sessions[i].quic.wipe()
+    }
+    s.quic_sessions.clear()
+    std.sys.Poll.close(mut s.poller) ?? ()
+    close_raw_fd(s.udp_fd)
+    s.udp_fd = -1i32
+    close_raw_fd(s.tcp_listener_fd)
+    s.tcp_listener_fd = -1i32
+}
+
+priv fn build_server_tls_config(cfg: InceptionConfig, for_quic: bool) -> veil.tls.ServerConfig needs { std.sys.Clock } {
+    let alpns = if for_quic {
+        ["h3"].to_vec()
+    } else {
+        ["h2", "http/1.1"].to_vec()
+    }
+    veil.tls.ServerConfig {
+        cert_chain: cfg.cert_chain.clone(),
+        signing_key: cfg.signing_key,
+        alpn_protocols: move alpns,
+        supported_groups: [
+            veil.tls.NamedGroup.X25519MlKem768,
+            .X25519,
+            .Secp256r1,
+            .Secp384r1,
+        ].to_vec(),
+        cert_compression: .Some(.Brotli),
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(veil.wall_unix_sec()),
+        ticket_stek: .None,
+        quic_transport_params: .None,
+        now_ms: veil.wall_unix_ms(),
+    }
+}
+
+priv fn InceptionServer.accept_pending_tcp(
+    mut s: InceptionServer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { veil.Error } {
+    loop {
+        let listener_fd = std.os.from_raw(s.tcp_listener_fd)
+        let res = try std.sys.Net.accept_nonblocking(listener_fd)
+        let _ = std.os.into_raw(move listener_fd)
+        let accepted = match move res {
+            .Ok(fd) => move fd,
+            .Err(err) => {
+                if is_nonblocking_retry(err) {
+                    break
+                }
+                fail veil.Error.io("TCP accept failed")
+            },
+        }
+        std.sys.Net.set_nonblocking(accepted, true) ?? ()
+        let raw_client = std.os.into_raw(move accepted)
+        if s.tcp_sessions.len() >= MAX_ACTIVE_SESSIONS {
+            close_raw_fd(raw_client)
+            continue
+        }
+        let seed = veil.random_seed32()?
+        let sid_seed = veil.random_seed32()?
+        let sid = std.enc.hex_str(sid_seed[0..16])
+        std.sys.Poll.register(
+            mut s.poller,
+            raw_client,
+            std.sys.Token { raw: POLL_TOKEN_CLIENT_BASE + raw_client.to_u64() },
+            std.sys.Interest.of(.Readable),
+        ) ?? ()
+        let tls = veil.tls.ServerConnection.accept(
+            build_server_tls_config(s.cfg, false),
+            veil.tls.ServerRandomMaterial.from_seed(seed),
+        )
+        s.tcp_sessions.push(TcpSession {
+            raw_fd: raw_client,
+            sid,
+            tls: move tls,
+        })
+    }
+}
+
+priv fn InceptionServer.step_tcp_sessions(
+    mut s: InceptionServer,
+) needs { std.sys.Net, std.sys.Poll } fails { veil.Error } {
+    let h3_port: Option<u16> = if s.udp_fd >= 0i32 {
+        .Some(s.bound_port)
+    } else {
+        .None
+    }
+    let scratch = std.bytes.Bytes.with_capacity(TCP_RECV_BUFFER_BYTES)
+    for idx in 0u64..s.tcp_sessions.len() {
+        if s.tcp_sessions[idx].closed {
+            continue
+        }
+        if s.tcp_sessions[idx].tx_offset < s.tcp_sessions[idx].pending_tx.len() {
+            s.tcp_sessions[idx].queue_and_flush_tx([])
+            if s.tcp_sessions[idx].closed {
+                continue
+            }
+        }
+        scratch.consume(scratch.len())
+        let fd = std.os.from_raw(s.tcp_sessions[idx].raw_fd)
+        let recv_res = try std.sys.Net.recv_upto(fd, mut scratch, TCP_RECV_BUFFER_BYTES)
+        let _ = std.os.into_raw(move fd)
+        match recv_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    s.tcp_sessions[idx].closed = true
+                    continue
+                }
+                if (try s.tcp_sessions[idx].tls.feed_network(scratch.view_of())) is .Err(_) {
+                    s.tcp_sessions[idx].closed = true
+                    continue
+                }
+            },
+            .Err(err) => {
+                if !is_nonblocking_retry(err) {
+                    s.tcp_sessions[idx].closed = true
+                    continue
+                }
+            },
+        }
+
+        let tx_hs = s.tcp_sessions[idx].tls.take_network_tx()
+        if tx_hs.len() > 0u64 {
+            s.tcp_sessions[idx].queue_and_flush_tx(tx_hs.view_of())
+        }
+        if !s.tcp_sessions[idx].tls.is_handshake_complete() {
+            continue
+        }
+
+        let alpn = s.tcp_sessions[idx].tls.negotiated_alpn() ?? "http/1.1"
+        if alpn == "h2" && s.tcp_sessions[idx].h2 is .None {
+            let h2_srv = veil.http.Http2Connection.new_server()
+            let init_tx = h2_srv.take_tx()
+            s.tcp_sessions[idx].tls.write_app_data(init_tx.view_of()) ?? ()
+            let net_out = s.tcp_sessions[idx].tls.take_network_tx()
+            s.tcp_sessions[idx].queue_and_flush_tx(net_out.view_of())
+            s.tcp_sessions[idx].h2 = .Some(move h2_srv)
+        }
+
+        let app_in = s.tcp_sessions[idx].tls.take_app_data()
+        if app_in.len() == 0u64 {
+            continue
+        }
+
+        let h2_slot = std.mem.replace(mut s.tcp_sessions[idx].h2, .None)
+        if move h2_slot is .Some(h2) {
+            let evs_res = try h2.feed(app_in.view_of())
+            let .Ok(evs) = move evs_res else {
+                s.tcp_sessions[idx].closed = true
+                continue
+            }
+            for ev in move evs {
+                if move ev is .RequestReceived { stream_id, head, body: _ } {
+                    let key = session_cookie_key(head.headers, s.tcp_sessions[idx].sid)
+                    let slot = s.captures.slot_for(s.cfg.profile_name, key)
+                    if s.tcp_sessions[idx].tls.observed_client_hello() is .Some(obs) {
+                        s.captures.slots[slot].state.ja3_raw = .Some(veil.tls.ja3_raw_string(obs))
+                        s.captures.slots[slot].state.ja4 = .Some(veil.tls.ja4_string(obs, false))
+                        s.captures.slots[slot].state.tls_obs = .Some(obs)
+                    }
+                    if h2.observed_fingerprint() is .Some(h2_fp) {
+                        s.captures.slots[slot].state.akamai_h2 = .Some(h2_fp.akamai_string())
+                        s.captures.slots[slot].state.h2_obs = .Some(h2_fp)
+                    }
+                    let (resp_head, resp_body) = s.captures.slots[slot].state.handle_http_exchange(head, h3_port)?
+                    if resp_head.headers.contains("set-cookie") {
+                        resp_head.headers.append(
+                            "set-cookie",
+                            "veil_sid=${key}; Path=/; Secure; HttpOnly; SameSite=Lax",
+                        ) ?? ()
+                    }
+                    s.captures.revision += 1u64
+                    h2.send_response(stream_id, resp_head, resp_body.view_of()) ?? ()
+                }
+            }
+            let h2_tx = h2.take_tx()
+            if h2_tx.len() > 0u64 {
+                s.tcp_sessions[idx].tls.write_app_data(h2_tx.view_of()) ?? ()
+                let wire_tx = s.tcp_sessions[idx].tls.take_network_tx()
+                s.tcp_sessions[idx].queue_and_flush_tx(wire_tx.view_of())
+            }
+            s.tcp_sessions[idx].h2 = .Some(move h2)
+        } else {
+            for b in app_in {
+                s.tcp_sessions[idx].h1_rx.push(b)
+            }
+            let dec_res = try veil.http.decode_h1_request(
+                s.tcp_sessions[idx].h1_rx.view_of(),
+                H1_MAX_REQ_HEADERS_BYTES,
+                H1_MAX_REQ_BODY_BYTES,
+            )
+            if move dec_res is .Ok(decoded) {
+                let rem = s.tcp_sessions[idx].h1_rx[decoded.consumed..s.tcp_sessions[idx].h1_rx.len()].to_vec()
+                s.tcp_sessions[idx].h1_rx = move rem
+                let key = session_cookie_key(decoded.head.headers, s.tcp_sessions[idx].sid)
+                let slot = s.captures.slot_for(s.cfg.profile_name, key)
+                if s.tcp_sessions[idx].tls.observed_client_hello() is .Some(obs) {
+                    s.captures.slots[slot].state.ja3_raw = .Some(veil.tls.ja3_raw_string(obs))
+                    s.captures.slots[slot].state.ja4 = .Some(veil.tls.ja4_string(obs, false))
+                    s.captures.slots[slot].state.tls_obs = .Some(obs)
+                }
+                let (resp_head, resp_body) = s.captures.slots[slot].state.handle_http_exchange(decoded.head, h3_port)?
+                s.captures.revision += 1u64
+                let wire_resp: Vec<u8> = Vec.new()
+                if (try veil.http.encode_h1_response(resp_head, resp_body.view_of(), mut wire_resp)) is .Ok(_) {
+                    s.tcp_sessions[idx].tls.write_app_data(wire_resp.view_of()) ?? ()
+                    let wire_tx = s.tcp_sessions[idx].tls.take_network_tx()
+                    s.tcp_sessions[idx].queue_and_flush_tx(wire_tx.view_of())
+                }
+            }
+        }
+    }
+
+    let i = 0u64
+    while i < s.tcp_sessions.len() {
+        if s.tcp_sessions[i].closed {
+            std.sys.Poll.deregister(mut s.poller, s.tcp_sessions[i].raw_fd) ?? ()
+            s.tcp_sessions[i].tls.wipe()
+            close_raw_fd(s.tcp_sessions[i].raw_fd)
+            if (try s.tcp_sessions.swap_remove(i)) is .Err(_) {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn flush_server_h3(mut qs: QuicSession) {
+    let writes = qs.h3.take_writes()
+    for w in move writes {
+        if (w.stream_id & 3u64) == 3u64 {
+            let needed_count = ((w.stream_id - 3u64) / 4u64) + 1u64
+            while qs.opened_uni_streams < needed_count {
+                if (try qs.quic.open_stream(false)) is .Ok(_) {
+                    qs.opened_uni_streams += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        qs.quic.stream_send(w.stream_id, w.data.view_of(), w.fin) ?? ()
+    }
+}
+
+priv fn send_quic_session_packets(udp_fd: i32, mut qs: QuicSession) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let next = try qs.quic.poll_transmit(veil.mono_now_ns())
+        let .Ok(.Some(dgram)) = move next else {
+            break
+        }
+        let u = std.os.from_raw(udp_fd)
+        if (try std.sys.Net.send_to(u, qs.peer_addr, dgram.view_of())) is .Err(_) {
+            let _ = std.os.into_raw(move u)
+            break
+        }
+        let _ = std.os.into_raw(move u)
+    }
+}
+
+priv fn InceptionServer.step_udp_quic(
+    mut s: InceptionServer,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { veil.Error } {
+    if s.udp_fd < 0i32 {
+        return
+    }
+    let rx_buf = std.bytes.Bytes.with_capacity(UDP_RECV_BUFFER_BYTES)
+    loop {
+        rx_buf.consume(rx_buf.len())
+        let u = std.os.from_raw(s.udp_fd)
+        let recv_res = try std.sys.Net.recv_from(u, mut rx_buf, UDP_RECV_BUFFER_BYTES)
+        let _ = std.os.into_raw(move u)
+        let info = match recv_res {
+            .Ok(inf) => inf,
+            .Err(err) => {
+                if is_nonblocking_retry(err) {
+                    break
+                }
+                fail veil.Error.io("UDP recv_from failed")
+            },
+        }
+        let raw_view = rx_buf.view_of()
+        let n = if info.len <= raw_view.len() {
+            info.len
+        } else {
+            raw_view.len()
+        }
+        let pkt = raw_view[0..n]
+        let parsed = try veil.quic.inspect_packet_header_with_grease(pkt, SERVER_QUIC_CID_LEN, true)
+        let .Ok(hdr) = move parsed else {
+            continue
+        }
+
+        let found_idx: Option<u64> = .None
+        for i in 0u64..s.quic_sessions.len() {
+            if !s.quic_sessions[i].closed && s.quic_sessions[i].local_cid == hdr.dcid {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        if found_idx is .None {
+            if hdr.kind != .Initial || s.quic_sessions.len() >= MAX_ACTIVE_SESSIONS {
+                continue
+            }
+            let seed_cid = veil.random_seed32()?
+            let seed_tls = veil.random_seed32()?
+            let local_cid = try {
+                veil.quic.ConnectionId.from_slice(seed_cid[0..SERVER_QUIC_CID_LEN])?
+            } catch {
+                e => fail veil.Error.from_quic(e),
+            }
+            let tp = veil.quic.TransportParams.default_server(hdr.dcid, local_cid)
+            let accepted_quic = try veil.quic.Connection.accept(
+                build_server_tls_config(s.cfg, true),
+                veil.tls.ServerRandomMaterial.from_seed(seed_tls),
+                local_cid,
+                hdr.dcid,
+                tp,
+                true,
+                veil.mono_now_ns(),
+            )
+            let .Ok(quic_conn) = move accepted_quic else {
+                continue
+            }
+            let sid = std.enc.hex_str(seed_cid[16..32])
+            let idx = s.quic_sessions.len()
+            s.quic_sessions.push(QuicSession {
+                peer_addr: info.addr,
+                local_cid,
+                sid,
+                quic: move quic_conn,
+                h3: veil.http.Http3Connection.new_server(),
+            })
+            found_idx = .Some(idx)
+        }
+
+        let .Some(qidx) = found_idx else {
+            continue
+        }
+        s.quic_sessions[qidx].peer_addr = info.addr
+        let evs_res = try s.quic_sessions[qidx].quic.on_datagram(pkt, veil.mono_now_ns())
+        let .Ok(qevs) = move evs_res else {
+            s.quic_sessions[qidx].closed = true
+            continue
+        }
+        if s.quic_sessions[qidx].quic.is_established() && s.quic_sessions[qidx].opened_uni_streams == 0u64 {
+            flush_server_h3(mut s.quic_sessions[qidx])
+        }
+        let seen_streams: Set<u64> = Set.new()
+        for qev in move qevs {
+            if qev is .StreamReadable { stream_id } {
+                if !seen_streams.insert(stream_id) {
+                    continue
+                }
+                loop {
+                    let rd = try s.quic_sessions[qidx].quic.stream_recv(stream_id, QUIC_STREAM_RECV_CHUNK_BYTES)
+                    let .Ok((bytes, fin)) = move rd else {
+                        break
+                    }
+                    if bytes.len() == 0u64 && !fin {
+                        break
+                    }
+                    let h3_res = try s.quic_sessions[qidx].h3.feed_stream(stream_id, bytes.view_of(), fin)
+                    if move h3_res is .Ok(hevs) {
+                        for hev in move hevs {
+                            if move hev is .RequestReceived { stream_id: req_sid, head, body: _ } {
+                                let key = session_cookie_key(head.headers, s.quic_sessions[qidx].sid)
+                                let slot = s.captures.slot_for(s.cfg.profile_name, key)
+                                if s.quic_sessions[qidx].quic.observed_client_hello() is .Some(obs) {
+                                    s.captures.slots[slot].state.quic_obs = .Some(obs.clone())
+                                    s.captures.slots[slot].state.quic_ja4 = .Some(veil.tls.ja4_string(obs, true))
+                                }
+                                if s.quic_sessions[qidx].quic.peer_transport_params() is .Some(ptp) {
+                                    s.captures.slots[slot].state.quic_tp = .Some(ptp)
+                                }
+                                if s.quic_sessions[qidx].h3.observed_fingerprint() is .Some(h3_fp) {
+                                    s.captures.slots[slot].state.h3_obs = .Some(h3_fp)
+                                }
+                                let (rhead, rbody) = s.captures.slots[slot].state.handle_http_exchange(
+                                    head,
+                                    .Some(s.bound_port),
+                                )?
+                                s.captures.revision += 1u64
+                                s.quic_sessions[qidx].h3.send_response(req_sid, rhead, rbody.view_of()) ?? ()
+                            }
+                        }
+                    }
+                    if fin {
+                        break
+                    }
+                }
+            } else if qev is .ConnectionClosed { .. } {
+                s.quic_sessions[qidx].closed = true
+            }
+        }
+        if s.quic_sessions[qidx].quic.is_established() {
+            flush_server_h3(mut s.quic_sessions[qidx])
+        }
+        send_quic_session_packets(s.udp_fd, mut s.quic_sessions[qidx])
+    }
+
+    let now = veil.mono_now_ns()
+    for i in 0u64..s.quic_sessions.len() {
+        if !s.quic_sessions[i].closed {
+            if s.quic_sessions[i].quic.next_timeout_ns() is .Some(deadline) && now >= deadline {
+                s.quic_sessions[i].quic.on_timeout(now) ?? ()
+                send_quic_session_packets(s.udp_fd, mut s.quic_sessions[i])
+            }
+        }
+    }
+
+    let qi = 0u64
+    while qi < s.quic_sessions.len() {
+        if s.quic_sessions[qi].closed {
+            s.quic_sessions[qi].quic.wipe()
+            if (try s.quic_sessions.swap_remove(qi)) is .Err(_) {
+                break
+            }
+        } else {
+            qi += 1u64
+        }
+    }
+}
+
+pub fn InceptionServer.step(
+    mut s: InceptionServer,
+    wait_ns: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { veil.Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    if (try std.sys.Poll.wait(mut s.poller, mut events, .Some(wait_ns))) is .Err(_) {
+        // Interrupted poll wakes early; proceed to non-blocking socket drains.
+    }
+    s.accept_pending_tcp()?
+    s.step_tcp_sessions()?
+    s.step_udp_quic()?
+}

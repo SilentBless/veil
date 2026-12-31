@@ -1,0 +1,361 @@
+namespace veil.http
+
+// RFC 9204 Appendix A, in wire index order.
+priv const Q_NAMES: [str; 99] = [
+    ":authority",
+    ":path",
+    "age",
+    "content-disposition",
+    "content-length",
+    "cookie",
+    "date",
+    "etag",
+    "if-modified-since",
+    "if-none-match",
+    "last-modified",
+    "link",
+    "location",
+    "referer",
+    "set-cookie",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":scheme",
+    ":scheme",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    "accept",
+    "accept",
+    "accept-encoding",
+    "accept-ranges",
+    "access-control-allow-headers",
+    "access-control-allow-headers",
+    "access-control-allow-origin",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "content-encoding",
+    "content-encoding",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "range",
+    "strict-transport-security",
+    "strict-transport-security",
+    "strict-transport-security",
+    "vary",
+    "vary",
+    "x-content-type-options",
+    "x-xss-protection",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    "accept-language",
+    "access-control-allow-credentials",
+    "access-control-allow-credentials",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-allow-methods",
+    "access-control-allow-methods",
+    "access-control-expose-headers",
+    "access-control-request-headers",
+    "access-control-request-method",
+    "access-control-request-method",
+    "alt-svc",
+    "authorization",
+    "content-security-policy",
+    "early-data",
+    "expect-ct",
+    "forwarded",
+    "if-range",
+    "origin",
+    "purpose",
+    "server",
+    "timing-allow-origin",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "x-forwarded-for",
+    "x-frame-options",
+    "x-frame-options"
+]
+
+priv const Q_VALUES: [str; 99] = [
+    "",
+    "/",
+    "0",
+    "",
+    "0",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "CONNECT",
+    "DELETE",
+    "GET",
+    "HEAD",
+    "OPTIONS",
+    "POST",
+    "PUT",
+    "http",
+    "https",
+    "103",
+    "200",
+    "304",
+    "404",
+    "503",
+    "*/*",
+    "application/dns-message",
+    "gzip, deflate, br",
+    "bytes",
+    "cache-control",
+    "content-type",
+    "*",
+    "max-age=0",
+    "max-age=2592000",
+    "max-age=604800",
+    "no-cache",
+    "no-store",
+    "public, max-age=31536000",
+    "br",
+    "gzip",
+    "application/dns-message",
+    "application/javascript",
+    "application/json",
+    "application/x-www-form-urlencoded",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "text/css",
+    "text/html; charset=utf-8",
+    "text/plain",
+    "text/plain;charset=utf-8",
+    "bytes=0-",
+    "max-age=31536000",
+    "max-age=31536000; includesubdomains",
+    "max-age=31536000; includesubdomains; preload",
+    "accept-encoding",
+    "origin",
+    "nosniff",
+    "1; mode=block",
+    "100",
+    "204",
+    "206",
+    "302",
+    "400",
+    "403",
+    "421",
+    "425",
+    "500",
+    "",
+    "FALSE",
+    "TRUE",
+    "*",
+    "get",
+    "get, post, options",
+    "options",
+    "content-length",
+    "content-type",
+    "get",
+    "post",
+    "clear",
+    "",
+    "script-src 'none'; object-src 'none'; base-uri 'none'",
+    "1",
+    "",
+    "",
+    "",
+    "",
+    "prefetch",
+    "",
+    "*",
+    "1",
+    "",
+    "",
+    "deny",
+    "sameorigin"
+]
+
+// RFC 7541 Appendix B. Decode each canonical code by length and rank.
+priv const Q_CODE: [u32; 257] = [
+    8184u32, 8388568u32, 268435426u32, 268435427u32, 268435428u32, 268435429u32, 268435430u32, 268435431u32, 268435432u32, 16777194u32,
+    1073741820u32, 268435433u32, 268435434u32, 1073741821u32, 268435435u32, 268435436u32, 268435437u32, 268435438u32, 268435439u32, 268435440u32,
+    268435441u32, 268435442u32, 1073741822u32, 268435443u32, 268435444u32, 268435445u32, 268435446u32, 268435447u32, 268435448u32, 268435449u32,
+    268435450u32, 268435451u32, 20u32, 1016u32, 1017u32, 4090u32, 8185u32, 21u32, 248u32, 2042u32,
+    1018u32, 1019u32, 249u32, 2043u32, 250u32, 22u32, 23u32, 24u32, 0u32, 1u32,
+    2u32, 25u32, 26u32, 27u32, 28u32, 29u32, 30u32, 31u32, 92u32, 251u32,
+    32764u32, 32u32, 4091u32, 1020u32, 8186u32, 33u32, 93u32, 94u32, 95u32, 96u32,
+    97u32, 98u32, 99u32, 100u32, 101u32, 102u32, 103u32, 104u32, 105u32, 106u32,
+    107u32, 108u32, 109u32, 110u32, 111u32, 112u32, 113u32, 114u32, 252u32, 115u32,
+    253u32, 8187u32, 524272u32, 8188u32, 16380u32, 34u32, 32765u32, 3u32, 35u32, 4u32,
+    36u32, 5u32, 37u32, 38u32, 39u32, 6u32, 116u32, 117u32, 40u32, 41u32,
+    42u32, 7u32, 43u32, 118u32, 44u32, 8u32, 9u32, 45u32, 119u32, 120u32,
+    121u32, 122u32, 123u32, 32766u32, 2044u32, 16381u32, 8189u32, 268435452u32, 1048550u32, 4194258u32,
+    1048551u32, 1048552u32, 4194259u32, 4194260u32, 4194261u32, 8388569u32, 4194262u32, 8388570u32, 8388571u32, 8388572u32,
+    8388573u32, 8388574u32, 16777195u32, 8388575u32, 16777196u32, 16777197u32, 4194263u32, 8388576u32, 16777198u32, 8388577u32,
+    8388578u32, 8388579u32, 8388580u32, 2097116u32, 4194264u32, 8388581u32, 4194265u32, 8388582u32, 8388583u32, 16777199u32,
+    4194266u32, 2097117u32, 1048553u32, 4194267u32, 4194268u32, 8388584u32, 8388585u32, 2097118u32, 8388586u32, 4194269u32,
+    4194270u32, 16777200u32, 2097119u32, 4194271u32, 8388587u32, 8388588u32, 2097120u32, 2097121u32, 4194272u32, 2097122u32,
+    8388589u32, 4194273u32, 8388590u32, 8388591u32, 1048554u32, 4194274u32, 4194275u32, 4194276u32, 8388592u32, 4194277u32,
+    4194278u32, 8388593u32, 67108832u32, 67108833u32, 1048555u32, 524273u32, 4194279u32, 8388594u32, 4194280u32, 33554412u32,
+    67108834u32, 67108835u32, 67108836u32, 134217694u32, 134217695u32, 67108837u32, 16777201u32, 33554413u32, 524274u32, 2097123u32,
+    67108838u32, 134217696u32, 134217697u32, 67108839u32, 134217698u32, 16777202u32, 2097124u32, 2097125u32, 67108840u32, 67108841u32,
+    268435453u32, 134217699u32, 134217700u32, 134217701u32, 1048556u32, 16777203u32, 1048557u32, 2097126u32, 4194281u32, 2097127u32,
+    2097128u32, 8388595u32, 4194282u32, 4194283u32, 33554414u32, 33554415u32, 16777204u32, 16777205u32, 67108842u32, 8388596u32,
+    67108843u32, 134217702u32, 67108844u32, 67108845u32, 134217703u32, 134217704u32, 134217705u32, 134217706u32, 134217707u32, 268435454u32,
+    134217708u32, 134217709u32, 134217710u32, 134217711u32, 134217712u32, 67108846u32, 1073741823u32
+]
+
+priv const Q_BITS: [u8; 257] = [
+    13u8, 23u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 24u8,
+    30u8, 28u8, 28u8, 30u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 30u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 6u8, 10u8, 10u8, 12u8, 13u8, 6u8, 8u8, 11u8,
+    10u8, 10u8, 8u8, 11u8, 8u8, 6u8, 6u8, 6u8, 5u8, 5u8,
+    5u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 7u8, 8u8,
+    15u8, 6u8, 12u8, 10u8, 13u8, 6u8, 7u8, 7u8, 7u8, 7u8,
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 8u8, 7u8,
+    8u8, 13u8, 19u8, 13u8, 14u8, 6u8, 15u8, 5u8, 6u8, 5u8,
+    6u8, 5u8, 6u8, 6u8, 6u8, 5u8, 7u8, 7u8, 6u8, 6u8,
+    6u8, 5u8, 6u8, 7u8, 6u8, 5u8, 5u8, 6u8, 7u8, 7u8,
+    7u8, 7u8, 7u8, 15u8, 11u8, 14u8, 13u8, 28u8, 20u8, 22u8,
+    20u8, 20u8, 22u8, 22u8, 22u8, 23u8, 22u8, 23u8, 23u8, 23u8,
+    23u8, 23u8, 24u8, 23u8, 24u8, 24u8, 22u8, 23u8, 24u8, 23u8,
+    23u8, 23u8, 23u8, 21u8, 22u8, 23u8, 22u8, 23u8, 23u8, 24u8,
+    22u8, 21u8, 20u8, 22u8, 22u8, 23u8, 23u8, 21u8, 23u8, 22u8,
+    22u8, 24u8, 21u8, 22u8, 23u8, 23u8, 21u8, 21u8, 22u8, 21u8,
+    23u8, 22u8, 23u8, 23u8, 20u8, 22u8, 22u8, 22u8, 23u8, 22u8,
+    22u8, 23u8, 26u8, 26u8, 20u8, 19u8, 22u8, 23u8, 22u8, 25u8,
+    26u8, 26u8, 26u8, 27u8, 27u8, 26u8, 24u8, 25u8, 19u8, 21u8,
+    26u8, 27u8, 27u8, 26u8, 27u8, 24u8, 21u8, 21u8, 26u8, 26u8,
+    28u8, 27u8, 27u8, 27u8, 20u8, 24u8, 20u8, 21u8, 22u8, 21u8,
+    21u8, 23u8, 22u8, 22u8, 25u8, 25u8, 24u8, 24u8, 26u8, 23u8,
+    26u8, 27u8, 26u8, 26u8, 27u8, 27u8, 27u8, 27u8, 27u8, 28u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 26u8, 30u8
+]
+
+priv const Q_FIRST: [u32; 31] = [
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 20u32, 92u32, 248u32, 0u32,
+    1016u32, 2042u32, 4090u32, 8184u32, 16380u32, 32764u32, 0u32, 0u32, 0u32, 524272u32,
+    1048550u32, 2097116u32, 4194258u32, 8388568u32, 16777194u32, 33554412u32, 67108832u32, 134217694u32, 268435426u32, 0u32,
+    1073741820u32
+]
+
+priv const Q_OFFSET: [u16; 32] = [
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 10u16, 36u16, 68u16, 74u16,
+    74u16, 79u16, 82u16, 84u16, 90u16, 92u16, 95u16, 95u16, 95u16, 95u16,
+    98u16, 106u16, 119u16, 145u16, 174u16, 186u16, 190u16, 205u16, 224u16, 253u16,
+    253u16, 257u16
+]
+
+priv const Q_SYMBOL: [u16; 257] = [
+    48u16, 49u16, 50u16, 97u16, 99u16, 101u16, 105u16, 111u16, 115u16, 116u16,
+    32u16, 37u16, 45u16, 46u16, 47u16, 51u16, 52u16, 53u16, 54u16, 55u16,
+    56u16, 57u16, 61u16, 65u16, 95u16, 98u16, 100u16, 102u16, 103u16, 104u16,
+    108u16, 109u16, 110u16, 112u16, 114u16, 117u16, 58u16, 66u16, 67u16, 68u16,
+    69u16, 70u16, 71u16, 72u16, 73u16, 74u16, 75u16, 76u16, 77u16, 78u16,
+    79u16, 80u16, 81u16, 82u16, 83u16, 84u16, 85u16, 86u16, 87u16, 89u16,
+    106u16, 107u16, 113u16, 118u16, 119u16, 120u16, 121u16, 122u16, 38u16, 42u16,
+    44u16, 59u16, 88u16, 90u16, 33u16, 34u16, 40u16, 41u16, 63u16, 39u16,
+    43u16, 124u16, 35u16, 62u16, 0u16, 36u16, 64u16, 91u16, 93u16, 126u16,
+    94u16, 125u16, 60u16, 96u16, 123u16, 92u16, 195u16, 208u16, 128u16, 130u16,
+    131u16, 162u16, 184u16, 194u16, 224u16, 226u16, 153u16, 161u16, 167u16, 172u16,
+    176u16, 177u16, 179u16, 209u16, 216u16, 217u16, 227u16, 229u16, 230u16, 129u16,
+    132u16, 133u16, 134u16, 136u16, 146u16, 154u16, 156u16, 160u16, 163u16, 164u16,
+    169u16, 170u16, 173u16, 178u16, 181u16, 185u16, 186u16, 187u16, 189u16, 190u16,
+    196u16, 198u16, 228u16, 232u16, 233u16, 1u16, 135u16, 137u16, 138u16, 139u16,
+    140u16, 141u16, 143u16, 147u16, 149u16, 150u16, 151u16, 152u16, 155u16, 157u16,
+    158u16, 165u16, 166u16, 168u16, 174u16, 175u16, 180u16, 182u16, 183u16, 188u16,
+    191u16, 197u16, 231u16, 239u16, 9u16, 142u16, 144u16, 145u16, 148u16, 159u16,
+    171u16, 206u16, 215u16, 225u16, 236u16, 237u16, 199u16, 207u16, 234u16, 235u16,
+    192u16, 193u16, 200u16, 201u16, 202u16, 205u16, 210u16, 213u16, 218u16, 219u16,
+    238u16, 240u16, 242u16, 243u16, 255u16, 203u16, 204u16, 211u16, 212u16, 214u16,
+    221u16, 222u16, 223u16, 241u16, 244u16, 245u16, 246u16, 247u16, 248u16, 250u16,
+    251u16, 252u16, 253u16, 254u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16,
+    8u16, 11u16, 12u16, 14u16, 15u16, 16u16, 17u16, 18u16, 19u16, 20u16,
+    21u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16,
+    127u16, 220u16, 249u16, 10u16, 13u16, 22u16, 256u16
+]
+
+priv fn q_huff_size(text: str) -> u64 {
+    let bits = 0u64
+    for i in 0u64..text.len() { bits += Q_BITS[text.byte(i).to_u64()].to_u64() }
+    (bits + 7u64) / 8u64
+}
+
+priv fn q_huff_write(text: str, mut out: Vec<u8>) {
+    let acc = 0u64
+    let bits = 0u64
+    for i in 0u64..text.len() {
+        let sym = text.byte(i).to_u64()
+        let n = Q_BITS[sym].to_u64()
+        acc = (acc << n) | Q_CODE[sym].to_u64()
+        bits += n
+        while bits >= 8u64 {
+            bits -= 8u64
+            out.push(((acc >> bits) & 255u64).to_u8())
+        }
+        acc &= (1u64 << bits) - 1u64
+    }
+    if bits > 0u64 {
+        let pad = 8u64 - bits
+        out.push(((acc << pad) | ((1u64 << pad) - 1u64)).to_u8())
+    }
+}
+
+priv fn q_huff_read(data: [u8], limit: u64) -> str fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let code = 0u32
+    let n = 0u64
+    for i in 0u64..data.len() {
+        for bit in 0u64..8u64 {
+            code = (code << 1) | ((data[i] >> (7u64 - bit).to_u8()) & 1u8).to_u32()
+            n += 1u64
+            let start = Q_OFFSET[n].to_u64()
+            let end = Q_OFFSET[n + 1u64].to_u64()
+            if code >= Q_FIRST[n] {
+                let idx = start + (code - Q_FIRST[n]).to_u64()
+                if idx < end {
+                    let sym = Q_SYMBOL[idx]
+                    if sym == 256u16 { fail Error.QpackDecodeFailed }
+                    if out.len() >= limit { fail Error.HeaderListTooLarge }
+                    out.push(sym.to_u8())
+                    code = 0u32
+                    n = 0u64
+                }
+            }
+        }
+    }
+    if n > 7u64 || code != (1u32 << n.to_u32()) - 1u32 { fail Error.QpackDecodeFailed }
+    try { std.bytes.to_str(out.view_of())?.clone() } catch { _ => fail Error.QpackDecodeFailed }
+}

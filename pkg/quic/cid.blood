@@ -1,0 +1,34 @@
+namespace veil.quic
+
+/// RFC 9000 Section 17.2 maximum QUIC v1 Connection ID length (20 bytes).
+pub const MAX_CID_LEN: u64 = 20u64
+
+@derive(Copy, Eq)
+pub struct ConnectionId {
+    pub bytes: [u8; 20]
+    pub len: u8
+}
+
+pub fn ConnectionId.empty() -> ConnectionId {
+    ConnectionId { bytes: [0u8; 20], len: 0u8 }
+}
+
+pub fn ConnectionId.from_slice(raw: [u8]) -> ConnectionId fails { Error } {
+    if raw.len() > MAX_CID_LEN {
+        fail Error.Transport { kind: .ProtocolViolation }
+    }
+    let buf = [0u8; 20]
+    for i in 0u64..raw.len() { buf[i] = raw[i] }
+    ConnectionId { bytes: buf, len: raw.len().to_u8() }
+}
+
+pub fn ConnectionId.as_slice(cid: ConnectionId) -> [u8] from { cid } {
+    cid.bytes[0..cid.len.to_u64()]
+}
+
+pub fn ConnectionId.to_vec(cid: ConnectionId) -> Vec<u8> {
+    let n = cid.len.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(cid.bytes[i]) }
+    out
+}

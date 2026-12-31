@@ -1,0 +1,21 @@
+Package {
+    name: "veil.http"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep {
+            name: "octet"
+            source: .Git {
+                url: "https://github.com/SilentBless/octet.git"
+                rev: "66530f3a530d5db9c978a217bc1855706bb0b0c1"
+                path: "pkg/octet"
+            }
+            caps: []
+        }
+        Dep {
+            name: "brotli"
+            source: .Blood
+            caps: []
+        }
+    ]
+}

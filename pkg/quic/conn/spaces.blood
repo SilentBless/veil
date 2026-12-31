@@ -1,0 +1,97 @@
+namespace veil.quic
+
+struct SpaceState {
+    rx: Option<PacketKeys> = .None
+    tx: Option<PacketKeys> = .None
+    input: Reassembler = Reassembler.new()
+    tx_crypto_offset: u64 = 0u64
+    next_pn: u64 = 0u64
+    largest_rx: Option<u64> = .None
+    largest_ack: Option<u64> = .None
+    pending: Vec<Frame> = Vec.new()
+}
+
+struct SpaceBook {
+    spaces: Vec<SpaceState>
+}
+
+fn space_to_pn(i: u64) -> PacketNumberSpace {
+    if i == 0u64 { .InitialSpace } else if i == 1u64 { .HandshakeSpace } else { .AppSpace }
+}
+
+fn pn_to_space(s: PacketNumberSpace) -> u64 {
+    match s { .InitialSpace => 0u64, .HandshakeSpace => 1u64, .AppSpace => 2u64 }
+}
+
+fn space_to_level(i: u64) -> veil.tls.EncryptionLevel {
+    if i == 0u64 { .Initial } else if i == 1u64 { .Handshake } else { .Application }
+}
+
+fn level_to_space(level: veil.tls.EncryptionLevel) -> u64 {
+    match level { .Initial => 0u64, .Handshake => 1u64, .Application => 2u64 }
+}
+
+priv fn erase_packet_keys(mut k: Option<PacketKeys>) {
+    let old = move k
+    k = .None
+    if move old is .Some(keys) { keys.wipe() }
+}
+
+fn SpaceBook.new() -> SpaceBook {
+    let spaces: Vec<SpaceState> = Vec.with_capacity(3u64)
+    for _ in 0u64..3u64 { spaces.push(SpaceState {}) }
+    SpaceBook { spaces: move spaces }
+}
+
+fn SpaceBook.install_initial_keys(mut b: SpaceBook, server: bool, dcid: ConnectionId) fails { Error } {
+    let (client_keys, server_keys) = derive_initial_packet_keys(dcid.as_slice())?
+    erase_packet_keys(mut b.spaces[0].rx)
+    erase_packet_keys(mut b.spaces[0].tx)
+    if server {
+        b.spaces[0].rx = .Some(move client_keys)
+        b.spaces[0].tx = .Some(move server_keys)
+    } else {
+        b.spaces[0].rx = .Some(move server_keys)
+        b.spaces[0].tx = .Some(move client_keys)
+    }
+}
+
+fn SpaceBook.set_rx_key(mut b: SpaceBook, level: veil.tls.EncryptionLevel, secret: veil.tls.TrafficSecret) fails { Error } {
+    let i = level_to_space(level)
+    erase_packet_keys(mut b.spaces[i].rx)
+    b.spaces[i].rx = .Some(PacketKeys.from_traffic_secret(secret)?)
+}
+
+fn SpaceBook.set_tx_key(mut b: SpaceBook, level: veil.tls.EncryptionLevel, secret: veil.tls.TrafficSecret) fails { Error } {
+    let i = level_to_space(level)
+    erase_packet_keys(mut b.spaces[i].tx)
+    b.spaces[i].tx = .Some(PacketKeys.from_traffic_secret(secret)?)
+}
+
+fn SpaceBook.queue_crypto(mut b: SpaceBook, i: u64, bytes: [u8]) {
+    b.spaces[i].pending.push(.Crypto { offset: b.spaces[i].tx_crypto_offset, data: bytes.to_vec() })
+    b.spaces[i].tx_crypto_offset += bytes.len()
+}
+
+fn SpaceBook.requeue_lost(mut b: SpaceBook, i: u64, lost: [SentPacketRecord]) {
+    for p in lost {
+        for f in p.frames {
+            b.spaces[i].pending.push(f.clone())
+        }
+    }
+}
+
+fn SpaceBook.discard(mut b: SpaceBook, i: u64) {
+    erase_packet_keys(mut b.spaces[i].rx)
+    erase_packet_keys(mut b.spaces[i].tx)
+    b.spaces[i].pending.clear()
+    b.spaces[i].input = Reassembler.new()
+}
+
+fn SpaceBook.wipe_all(mut b: SpaceBook) {
+    for i in 0u64..3u64 { b.discard(i) }
+}
+
+fn SpaceBook.highest_tx_space(b: SpaceBook) -> u64 {
+    if b.spaces[2].tx is .Some(_) { 2u64 } else if b.spaces[1].tx is .Some(_) { 1u64 } else { 0u64 }
+}

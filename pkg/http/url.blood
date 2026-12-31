@@ -1,0 +1,262 @@
+namespace veil.http
+
+pub struct Origin {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+}
+
+pub fn Origin.eq(a: Origin, b: Origin) -> bool {
+    a.port == b.port
+        && ascii_eq_ignore_case_str(a.scheme, b.scheme)
+        && ascii_eq_ignore_case_str(a.host, b.host)
+}
+
+pub fn Origin.is_https(o: Origin) -> bool {
+    ascii_eq_ignore_case_str(o.scheme, "https")
+}
+
+/// Formats `scheme://host` (or `scheme://host:port` when non-default) for `Origin` and `Referer` headers.
+pub fn Origin.serialize(o: Origin) -> str {
+    let default_port = (ascii_eq_ignore_case_str(o.scheme, "https") && o.port == 443u16)
+        || (ascii_eq_ignore_case_str(o.scheme, "http") && o.port == 80u16)
+    if default_port {
+        "${o.scheme}://${o.host}"
+    } else {
+        "${o.scheme}://${o.host}:${o.port}"
+    }
+}
+
+/// Authority string (`host` or `host:port` when non-default).
+pub fn Origin.authority(o: Origin) -> str {
+    let default_port = (ascii_eq_ignore_case_str(o.scheme, "https") && o.port == 443u16)
+        || (ascii_eq_ignore_case_str(o.scheme, "http") && o.port == 80u16)
+    if default_port {
+        o.host.clone()
+    } else {
+        "${o.host}:${o.port}"
+    }
+}
+
+/// Registrable-site comparison heuristic for W3C `Sec-Fetch-Site: same-site` vs `cross-site`.
+pub fn Origin.is_same_site(a: Origin, b: Origin) -> bool {
+    if !ascii_eq_ignore_case_str(a.scheme, b.scheme) {
+        return false
+    }
+    if ascii_eq_ignore_case_str(a.host, b.host) {
+        return true
+    }
+    let ha = std.bytes.of_str(a.host)
+    let hb = std.bytes.of_str(b.host)
+    let sa = registrable_domain(ha.view_of())
+    let sb = registrable_domain(hb.view_of())
+    if sa.len() == 0u64 || sb.len() == 0u64 { return false }
+    ascii_eq_ignore_case(sa, sb)
+}
+
+priv fn is_ipv4_or_bracket_literal(host: [u8]) -> bool {
+    if host.len() == 0u64 { return false }
+    if host[0] == 0x5bu8 { return true }
+    let all_digits_dots = true
+    for i in 0u64..host.len() {
+        let c = host[i]
+        if !((c >= 0x30u8 && c <= 0x39u8) || c == 0x2eu8) {
+            all_digits_dots = false
+        }
+    }
+    all_digits_dots
+}
+
+priv fn registrable_domain(host: [u8]) -> [u8] from { host } {
+    if is_ipv4_or_bracket_literal(host) { return host[0..0] }
+    let dots: Vec<u64> = Vec.new()
+    for i in 0u64..host.len() {
+        if host[i] == 0x2eu8 { dots.push(i) }
+    }
+    if dots.len() == 0u64 { return host[0..0] }
+    if dots.len() == 1u64 { return host }
+    let tld_len = host.len() - (dots[dots.len() - 1u64] + 1u64)
+    let sld_start = dots[dots.len() - 2u64] + 1u64
+    let sld_len = dots[dots.len() - 1u64] - sld_start
+    if tld_len == 2u64 && sld_len <= 3u64 && dots.len() >= 3u64 {
+        let start = dots[dots.len() - 3u64] + 1u64
+        return host[start..host.len()]
+    }
+    host[sld_start..host.len()]
+}
+
+pub struct Url {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path: str
+    pub query: str
+}
+
+pub fn Url.origin(u: Url) -> Origin {
+    Origin { scheme: u.scheme.clone(), host: u.host.clone(), port: u.port }
+}
+
+pub fn Url.request_target(u: Url) -> str {
+    if u.query.len() == 0u64 {
+        u.path.clone()
+    } else {
+        "${u.path}?${u.query}"
+    }
+}
+
+pub fn Url.serialize(u: Url) -> str {
+    let base = u.origin().serialize()
+    let target = u.request_target()
+    "${base}${target}"
+}
+
+priv fn lowercase_ascii_str(raw: [u8]) -> str fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(ascii_lower_byte(raw[i]))
+    }
+    try { std.bytes.to_str(out.view_of())?.clone() } catch { _ => fail Error.InvalidUrl }
+}
+
+priv fn slice_to_str(raw: [u8]) -> str fails { Error } {
+    try { std.bytes.to_str(raw)?.clone() } catch { _ => fail Error.InvalidUrl }
+}
+
+priv fn parse_u16_port(raw: [u8]) -> u16 fails { Error } {
+    if raw.len() == 0u64 || raw.len() > 5u64 { fail Error.InvalidUrl }
+    let acc = 0u64
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c < 0x30u8 || c > 0x39u8 { fail Error.InvalidUrl }
+        acc = acc * 10u64 + (c - 0x30u8).to_u64()
+    }
+    if acc == 0u64 || acc > 65535u64 { fail Error.InvalidUrl }
+    acc.to_u16()
+}
+
+/// Strict RFC 3986 HTTP/HTTPS URL parser rejecting control characters and malformed authorities.
+pub fn Url.parse(input: str) -> Url fails { Error } {
+    let raw_vec = std.bytes.of_str(input)
+    let b = raw_vec.view_of()
+    if b.len() == 0u64 { fail Error.InvalidUrl }
+    for i in 0u64..b.len() {
+        if b[i] <= 0x20u8 || b[i] == 0x7fu8 { fail Error.InvalidUrl }
+    }
+    let sep = std.u64.MAX
+    if b.len() >= 4u64 {
+        for i in 0u64..(b.len() - 2u64) {
+            if b[i] == 0x3au8 && b[i + 1u64] == 0x2fu8 && b[i + 2u64] == 0x2fu8 {
+                sep = i
+                break
+            }
+        }
+    }
+    if sep == std.u64.MAX || sep == 0u64 { fail Error.InvalidUrl }
+    let scheme = lowercase_ascii_str(b[0..sep])?
+    let default_port = if scheme == "https" {
+        443u16
+    } else if scheme == "http" {
+        80u16
+    } else {
+        fail Error.InvalidUrl
+    }
+
+    let rest_start = sep + 3u64
+    let auth_end = b.len()
+    for i in rest_start..b.len() {
+        if b[i] == 0x2fu8 || b[i] == 0x3fu8 || b[i] == 0x23u8 {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == rest_start { fail Error.InvalidUrl }
+    let auth = b[rest_start..auth_end]
+    for i in 0u64..auth.len() {
+        if auth[i] == 0x40u8 { fail Error.InvalidUrl }
+    }
+
+    let host = ""
+    let port = default_port
+    if auth[0] == 0x5bu8 {
+        let close = std.u64.MAX
+        for i in 1u64..auth.len() {
+            if auth[i] == 0x5du8 {
+                close = i
+                break
+            }
+        }
+        if close == std.u64.MAX || close == 1u64 { fail Error.InvalidUrl }
+        host = lowercase_ascii_str(auth[0..(close + 1u64)])?
+        if close + 1u64 < auth.len() {
+            if auth[close + 1u64] != 0x3au8 { fail Error.InvalidUrl }
+            port = parse_u16_port(auth[(close + 2u64)..auth.len()])?
+        }
+    } else {
+        let colon = std.u64.MAX
+        for i in 0u64..auth.len() {
+            if auth[i] == 0x3au8 {
+                if colon != std.u64.MAX { fail Error.InvalidUrl }
+                colon = i
+            }
+        }
+        if colon == std.u64.MAX {
+            host = lowercase_ascii_str(auth)?
+        } else {
+            if colon == 0u64 { fail Error.InvalidUrl }
+            host = lowercase_ascii_str(auth[0..colon])?
+            port = parse_u16_port(auth[(colon + 1u64)..auth.len()])?
+        }
+    }
+
+    let frag_pos = b.len()
+    for i in auth_end..b.len() {
+        if b[i] == 0x23u8 {
+            frag_pos = i
+            break
+        }
+    }
+    let pq = b[auth_end..frag_pos]
+    let q_pos = std.u64.MAX
+    for i in 0u64..pq.len() {
+        if pq[i] == 0x3fu8 {
+            q_pos = i
+            break
+        }
+    }
+    let path = ""
+    let query = ""
+    if q_pos == std.u64.MAX {
+        path = if pq.len() == 0u64 { "/" } else { slice_to_str(pq)? }
+    } else {
+        path = if q_pos == 0u64 { "/" } else { slice_to_str(pq[0..q_pos])? }
+        query = slice_to_str(pq[(q_pos + 1u64)..pq.len()])?
+    }
+    if path.byte(0) != 0x2fu8 { fail Error.InvalidUrl }
+    Url { scheme: move scheme, host: move host, port, path: move path, query: move query }
+}
+
+/// Resolves a `Location` redirect target against `base`.
+pub fn Url.resolve(base: Url, location: str) -> Url fails { Error } {
+    let loc_vec = std.bytes.of_str(location)
+    let lb = loc_vec.view_of()
+    if lb.len() == 0u64 { fail Error.InvalidUrl }
+    if lb.len() >= 7u64 && (ascii_slice_eq_ignore_case_str(lb[0..7], "http://")
+        || (lb.len() >= 8u64 && ascii_slice_eq_ignore_case_str(lb[0..8], "https://"))) {
+        return Url.parse(location)?
+    }
+    if lb.len() >= 2u64 && lb[0] == 0x2fu8 && lb[1] == 0x2fu8 {
+        return Url.parse("${base.scheme}:${location}")?
+    }
+    if lb[0] == 0x2fu8 {
+        return Url.parse("${base.origin().serialize()}${location}")?
+    }
+    let path_vec = std.bytes.of_str(base.path)
+    let pb = path_vec.view_of()
+    let last_slash = 0u64
+    for i in 0u64..pb.len() {
+        if pb[i] == 0x2fu8 { last_slash = i }
+    }
+    let dir = slice_to_str(pb[0..(last_slash + 1u64)])?
+    Url.parse("${base.origin().serialize()}${dir}${location}")?
+}

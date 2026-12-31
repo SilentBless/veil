@@ -1,0 +1,440 @@
+namespace veil.http
+
+priv fn hp_int(mut out: Vec<u8>, bits: u8, prefix: u8, value: u64) {
+    let mask = (1u64 << bits.to_u64()) - 1u64
+    if value < mask {
+        out.push(prefix | value.to_u8())
+        return
+    }
+    out.push(prefix | mask.to_u8())
+    let n = value - mask
+    while n >= 128u64 {
+        out.push(128u8 | (n & 127u64).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+}
+
+priv fn hp_read(src: [u8], mut at: u64, bits: u8) -> u64 fails { Error } {
+    if at >= src.len() {
+        fail Error.HpackDecodeFailed
+    }
+    let mask = (1u64 << bits.to_u64()) - 1u64
+    let n = src[at].to_u64() & mask
+    at += 1u64
+    if n < mask {
+        return n
+    }
+    let shift = 0u64
+    while at < src.len() {
+        let b = src[at]
+        at += 1u64
+        let digit = (b & 127u8).to_u64()
+        if shift >= 64u64 || digit > ((std.u64.MAX - n) >> shift) {
+            fail Error.HpackDecodeFailed
+        }
+        n += digit << shift
+        if b < 128u8 {
+            return n
+        }
+        shift += 7u64
+    }
+    fail Error.HpackDecodeFailed
+}
+
+priv fn hp_string(mut out: Vec<u8>, s: [u8], huffman: bool) {
+    if !huffman {
+        hp_int(mut out, 7u8, 0u8, s.len())
+        for i in 0u64..s.len() {
+            out.push(s[i])
+        }
+        return
+    }
+    let bits = 0u64
+    for i in 0u64..s.len() {
+        bits += HP_WIDTHS[s[i].to_u64()].to_u64()
+    }
+    hp_int(mut out, 7u8, 128u8, (bits + 7u64) / 8u64)
+    let acc = 0u64
+    let left = 0u64
+    for i in 0u64..s.len() {
+        let sym = s[i].to_u64()
+        let width = HP_WIDTHS[sym].to_u64()
+        acc = (acc << width) | HP_CODES[sym].to_u64()
+        left += width
+        while left >= 8u64 {
+            left -= 8u64
+            out.push(((acc >> left) & 255u64).to_u8())
+        }
+        acc = acc & ((1u64 << left) - 1u64)
+    }
+    if left != 0u64 {
+        let pad = 8u64 - left
+        out.push(((acc << pad) | ((1u64 << pad) - 1u64)).to_u8())
+    }
+}
+
+priv fn hp_decode_string(src: [u8], mut at: u64, limit: u64, mut mode: Option<bool>) -> Vec<u8> fails { Error } {
+    if at >= src.len() {
+        fail Error.HpackDecodeFailed
+    }
+    let huff = (src[at] & 128u8) != 0u8
+    if huff {
+        mode = .Some(true)
+    } else {
+        match mode {
+            .None => { mode = .Some(false) },
+            .Some(_) => {},
+        }
+    }
+    let n = hp_read(src, mut at, 7u8)?
+    if n > src.len() - at {
+        fail Error.HpackDecodeFailed
+    }
+    let raw = src[at..(at + n)]
+    at += n
+    if !huff {
+        if n > limit {
+            fail Error.HeaderListTooLarge
+        }
+        return raw.to_vec()
+    }
+    let out: Vec<u8> = Vec.new()
+    let node = 0u64
+    let tail = 0u64
+    let ones = true
+    for i in 0u64..raw.len() {
+        for j in 0u64..8u64 {
+            let bit = ((raw[i] >> (7u64 - j).to_u8()) & 1u8).to_u64()
+            let edge = HP_EDGES[node * 2u64 + bit]
+            tail += 1u64
+            ones = ones && bit == 1u64
+            if edge < 0i16 {
+                let sym = -1i16 - edge
+                if sym == 256i16 {
+                    fail Error.HpackDecodeFailed
+                }
+                if out.len() >= limit {
+                    fail Error.HeaderListTooLarge
+                }
+                out.push(sym.to_u8())
+                node = 0u64
+                tail = 0u64
+                ones = true
+            } else {
+                node = edge.to_u64()
+            }
+        }
+    }
+    if tail > 7u64 || !ones {
+        fail Error.HpackDecodeFailed
+    }
+    move out
+}
+
+pub struct HpackField {
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+    pub never_indexed: bool
+}
+
+priv fn hp_size(h: Header) -> u64 {
+    32u64 + h.name.len() + h.value.len()
+}
+
+priv struct HpTable {
+    entries: Vec<HpackField>
+    oldest: u64
+    used: u64
+    capacity: u64
+}
+
+priv fn HpTable.new(capacity: u64) -> HpTable {
+    HpTable {
+        entries: Vec.new(),
+        oldest: 0u64,
+        used: 0u64,
+        capacity,
+    }
+}
+
+priv fn hp_raw_size(h: HpackField) -> u64 {
+    32u64 + h.name.len() + h.value.len()
+}
+
+priv fn HpTable.resize(mut t: HpTable, capacity: u64) {
+    t.capacity = capacity
+    while t.used > capacity {
+        t.used -= hp_raw_size(t.entries[t.oldest])
+        t.entries[t.oldest].name = Vec.new()
+        t.entries[t.oldest].value = Vec.new()
+        t.oldest += 1u64
+    }
+    if t.oldest == t.entries.len() {
+        t.entries.clear()
+        t.oldest = 0u64
+    } else if t.oldest >= t.entries.len() - t.oldest {
+        t.entries = t.entries.slice(t.oldest, t.entries.len())
+        t.oldest = 0u64
+    }
+}
+
+priv fn HpTable.insert(mut t: HpTable, h: HpackField) {
+    t.used += hp_raw_size(h)
+    t.entries.push(h.clone())
+    t.resize(t.capacity)
+}
+
+priv fn HpTable.get(t: HpTable, index: u64) -> HpackField fails { Error } {
+    if index == 0u64 {
+        fail Error.HpackDecodeFailed
+    }
+    if index <= 61u64 {
+        return HpackField {
+            name: std.bytes.of_str(HP_NAMES[index - 1u64]),
+            never_indexed: false,
+            value: std.bytes.of_str(HP_VALUES[index - 1u64]),
+        }
+    }
+    if index - 61u64 > t.entries.len() - t.oldest {
+        fail Error.HpackDecodeFailed
+    }
+    t.entries[t.entries.len() - (index - 61u64)].clone()
+}
+
+priv fn hp_sensitive(s: [u8]) -> bool {
+    ascii_slice_eq_ignore_case_str(s, "cookie")
+        || ascii_slice_eq_ignore_case_str(s, "authorization")
+        || ascii_slice_eq_ignore_case_str(s, "proxy-authorization")
+}
+
+pub struct HpackEncoder {
+    table: HpTable
+    pending_min: u64
+    pending: bool
+    huffman: bool
+}
+
+pub fn HpackEncoder.new(capacity: u64, use_huffman: bool) -> HpackEncoder {
+    HpackEncoder {
+        table: HpTable.new(capacity),
+        pending_min: capacity,
+        pending: capacity != 4096u64,
+        huffman: use_huffman,
+    }
+}
+
+pub fn HpackEncoder.resize(mut e: HpackEncoder, capacity: u64) {
+    if !e.pending || capacity < e.pending_min {
+        e.pending_min = capacity
+    }
+    e.pending = true
+    e.table.resize(capacity)
+}
+
+priv fn HpackEncoder.begin(mut e: HpackEncoder, mut out: Vec<u8>) {
+    if e.pending {
+        hp_int(mut out, 5u8, 32u8, e.pending_min)
+        if e.pending_min != e.table.capacity {
+            hp_int(mut out, 5u8, 32u8, e.table.capacity)
+        }
+        e.pending = false
+    }
+}
+
+priv fn HpackEncoder.field(mut e: HpackEncoder, name: [u8], value: [u8], never_indexed: bool, mut out: Vec<u8>) {
+    let name_idx = 0u64
+    let exact = 0u64
+    for j in 0u64..61u64 {
+        if slice_eq_str(name, HP_NAMES[j]) {
+            if name_idx == 0u64 {
+                name_idx = j + 1u64
+            }
+            if slice_eq_str(value, HP_VALUES[j]) {
+                exact = j + 1u64
+                break
+            }
+        }
+    }
+    for j in 0u64..(e.table.entries.len() - e.table.oldest) {
+        let ent = e.table.entries[e.table.entries.len() - 1u64 - j]
+        if std.bytes.eq(ent.name.view_of(), name) {
+            if name_idx == 0u64 {
+                name_idx = j + 62u64
+            }
+            if exact == 0u64 && std.bytes.eq(ent.value.view_of(), value) {
+                exact = j + 62u64
+                break
+            }
+        }
+    }
+    let sensitive = never_indexed || hp_sensitive(name)
+    if exact != 0u64 && !sensitive {
+        hp_int(mut out, 7u8, 128u8, exact)
+    } else {
+        if sensitive {
+            hp_int(mut out, 4u8, 16u8, name_idx)
+        } else {
+            hp_int(mut out, 6u8, 64u8, name_idx)
+        }
+        if name_idx == 0u64 {
+            hp_string(mut out, name, e.huffman)
+        }
+        hp_string(mut out, value, e.huffman)
+        if !sensitive {
+            e.table.insert(HpackField {
+                name: name.to_vec(),
+                value: value.to_vec(),
+                never_indexed: false,
+            })
+        }
+    }
+}
+
+pub fn HpackEncoder.encode_fields(mut e: HpackEncoder, fields: [HpackField], mut out: Vec<u8>) {
+    e.begin(mut out)
+    for i in 0u64..fields.len() {
+        e.field(fields[i].name.view_of(), fields[i].value.view_of(), fields[i].never_indexed, mut out)
+    }
+}
+
+pub fn HpackEncoder.encode(mut e: HpackEncoder, headers: Headers, mut out: Vec<u8>) {
+    e.begin(mut out)
+    for i in 0u64..headers.len() {
+        let n = std.bytes.of_str(headers.items[i].name)
+        let v = std.bytes.of_str(headers.items[i].value)
+        e.field(n.view_of(), v.view_of(), false, mut out)
+    }
+}
+
+pub struct HpackDecoder {
+    table: HpTable
+    max_capacity: u64
+    required: Option<u64>
+    mode: Option<bool>
+}
+
+pub fn HpackDecoder.new(max_capacity: u64) -> HpackDecoder {
+    HpackDecoder {
+        table: HpTable.new(if max_capacity < 4096u64 {
+            max_capacity
+        } else {
+            4096u64
+        }),
+        max_capacity,
+        mode: .None,
+        required: if max_capacity < 4096u64 {
+            .Some(max_capacity)
+        } else {
+            .None
+        },
+    }
+}
+
+pub fn HpackDecoder.set_max_capacity(mut d: HpackDecoder, capacity: u64) {
+    if capacity < d.table.capacity {
+        match d.required {
+            .Some(old) => {
+                if capacity < old {
+                    d.required = .Some(capacity)
+                }
+            },
+            .None => {
+                d.required = .Some(capacity)
+            },
+        }
+    }
+    d.max_capacity = capacity
+}
+
+pub fn HpackDecoder.decode_fields(mut d: HpackDecoder, src: [u8], max_list_size: u64) -> Vec<HpackField> fails { Error } {
+    let out: Vec<HpackField> = Vec.new()
+    d.mode = .None
+    let left = max_list_size
+    let updates = 0u8
+    let previous = 0u64
+    let at = 0u64
+    while at < src.len() {
+        let b = src[at]
+        if (b & 224u8) == 32u8 {
+            if out.len() != 0u64 || updates >= 2u8 {
+                fail Error.HpackDecodeFailed
+            }
+            let n = hp_read(src, mut at, 5u8)?
+            if n > d.max_capacity || n < previous {
+                fail Error.HpackDecodeFailed
+            }
+            match d.required {
+                .Some(limit) => {
+                    if n > limit {
+                        fail Error.HpackDecodeFailed
+                    }
+                },
+                .None => {},
+            }
+            d.required = .None
+            previous = n
+            updates += 1u8
+            d.table.resize(n)
+            continue
+        }
+        match d.required {
+            .Some(_) => fail Error.HpackDecodeFailed,
+            .None => {},
+        }
+        let h = if (b & 128u8) != 0u8 {
+            d.table.get(hp_read(src, mut at, 7u8)?)?
+        } else {
+            let add = (b & 64u8) != 0u8
+            let index = hp_read(src, mut at, if add { 6u8 } else { 4u8 })?
+            let name = if index == 0u64 {
+                hp_decode_string(src, mut at, left, mut d.mode)?
+            } else {
+                d.table.get(index)?.name.clone()
+            }
+            if name.len() + 32u64 > left {
+                fail Error.HeaderListTooLarge
+            }
+            let value = hp_decode_string(src, mut at, left - 32u64 - name.len(), mut d.mode)?
+            let field = HpackField {
+                name: move name,
+                value: move value,
+                never_indexed: (b & 240u8) == 16u8,
+            }
+            if add {
+                d.table.insert(field)
+            }
+            move field
+        }
+        let size = hp_raw_size(h)
+        if size > left {
+            fail Error.HeaderListTooLarge
+        }
+        left -= size
+        out.push(move h)
+    }
+    match d.required {
+        .Some(_) => fail Error.HpackDecodeFailed,
+        .None => {},
+    }
+    move out
+}
+
+pub fn HpackDecoder.decode(mut d: HpackDecoder, src: [u8], max_list_size: u64) -> Headers fails { Error } {
+    let fields = d.decode_fields(src, max_list_size)?
+    let out = Headers.with_capacity(fields.len())
+    for i in 0u64..fields.len() {
+        let name = try {
+            std.bytes.to_str(fields[i].name.view_of())?.clone()
+        } catch {
+            _ => fail Error.HpackDecodeFailed,
+        }
+        let value = try {
+            std.bytes.to_str(fields[i].value.view_of())?.clone()
+        } catch {
+            _ => fail Error.HpackDecodeFailed,
+        }
+        out.items.push(Header { name: move name, value: move value })
+    }
+    move out
+}

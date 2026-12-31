@@ -1,0 +1,470 @@
+namespace tests.pki
+
+priv fn append_encoded(mut into: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        into.push(b)
+    }
+}
+
+priv fn wrapped(tag: u8, body: [u8]) -> Vec<u8> {
+    let d = signet.encoding.DerBuf.new()
+    d.write_tlv(tag, body)
+    d.into_bytes()
+}
+
+priv fn cn_der(name: str) -> Vec<u8> {
+    let r = signet.encoding.DerBuf.new()
+    r.write_oid(b"\x55\x04\x03")
+    r.write_tlv(12u8, std.bytes.of_str(name))
+    wrapped(48u8, wrapped(49u8, wrapped(48u8, r.into_bytes())))
+}
+
+priv fn append_pair(mut b: Vec<u8>, n: u32) {
+    b.push(48u8 + (n / 10u32).to_u8())
+    b.push(48u8 + (n % 10u32).to_u8())
+}
+
+priv fn time_der(epoch: i64) -> Vec<u8> fails { veil.pki.Error } {
+    if epoch < -62135596800i64 || epoch > 253402300799i64 {
+        fail veil.pki.Error.MalformedDer
+    }
+    let days = epoch / 86400i64
+    let secs = epoch % 86400i64
+    if secs < 0i64 {
+        secs += 86400i64
+        days -= 1i64
+    }
+    let date = std.time.civil_from_days(days)
+    let year = date.year.to_u32()
+    let b: Vec<u8> = Vec.with_capacity(15u64)
+    let short = year >= 1950u32 && year < 2050u32
+    if !short {
+        append_pair(mut b, year / 100u32)
+    }
+    append_pair(mut b, year % 100u32)
+    append_pair(mut b, date.month.to_u32())
+    append_pair(mut b, date.day.to_u32())
+    append_pair(mut b, (secs / 3600i64).to_u32())
+    append_pair(mut b, ((secs / 60i64) % 60i64).to_u32())
+    append_pair(mut b, (secs % 60i64).to_u32())
+    b.push(90u8)
+    wrapped(if short { 23u8 } else { 24u8 }, b)
+}
+
+priv fn add_ext(mut dest: signet.encoding.DerBuf, oid: [u8], critical: bool, der: [u8]) {
+    let x = signet.encoding.DerBuf.new()
+    x.write_oid(oid)
+    if critical {
+        x.write_tlv(1u8, b"\xff")
+    }
+    x.write_octet_string(der)
+    dest.write_sequence(x.into_bytes())
+}
+
+priv fn make_leaf_exts(dns_name: str) -> Vec<u8> {
+    let ext = signet.encoding.DerBuf.new()
+    add_ext(mut ext, b"\x55\x1d\x13", true, wrapped(48u8, []))
+    add_ext(mut ext, b"\x55\x1d\x0f", true, wrapped(3u8, [7u8, 128u8]))
+    let eku = signet.encoding.DerBuf.new()
+    eku.write_oid(b"\x2b\x06\x01\x05\x05\x07\x03\x01")
+    add_ext(mut ext, b"\x55\x1d\x25", false, wrapped(48u8, eku.into_bytes()))
+    let names = signet.encoding.DerBuf.new()
+    names.write_tlv(0x82u8, std.bytes.of_str(dns_name))
+    add_ext(mut ext, b"\x55\x1d\x11", false, wrapped(48u8, names.into_bytes()))
+    wrapped(0xa3u8, wrapped(48u8, ext.into_bytes()))
+}
+
+priv fn sample_key(i: u8, ec: bool) -> veil.pki.SigningKey {
+    let raw = [0u8; 32]
+    raw[31] = i
+    if ec { .P256 { scalar: raw } } else { .Ed25519 { seed: raw } }
+}
+
+priv fn sample_spec(subject: str, parent: str, ca: bool) -> veil.pki.CertSpec {
+    veil.pki.CertSpec {
+        subject_cn: subject.clone(),
+        issuer_cn: parent.clone(),
+        not_before: -1000000000i64,
+        not_after: 3000000000i64,
+        is_ca: ca,
+        key_cert_sign: ca,
+        server_auth: !ca,
+        sans: Vec.new(),
+        permitted: Vec.new(),
+        excluded: Vec.new(),
+    }
+}
+
+priv struct Fixture {
+    chain: Vec<Vec<u8>>
+    roots: veil.pki.TrustStore
+}
+
+priv fn fixture(root: veil.pki.CertSpec, mid: veil.pki.CertSpec, leaf: veil.pki.CertSpec, ec: bool) -> Fixture fails { veil.pki.Error } {
+    let r = sample_key(1u8, ec)
+    let m = sample_key(2u8, ec)
+    let l = sample_key(3u8, ec)
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(veil.pki.build_x509_der(root, r, r)?)?
+    let chain: Vec<Vec<u8>> = Vec.new()
+    chain.push(veil.pki.build_x509_der(leaf, l, m)?)
+    chain.push(veil.pki.build_x509_der(mid, m, r)?)
+    Fixture { chain, roots }
+}
+
+priv fn sample_leaf(s: str) -> veil.pki.CertSpec {
+    let c = sample_spec("common.example", "middle", false)
+    if s.len() != 0u64 {
+        c.sans.push(.Dns { name: s.clone() })
+    }
+    c
+}
+
+priv fn pinned(der: [u8]) -> Fixture fails { veil.pki.Error } {
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(der)?
+    let chain: Vec<Vec<u8>> = Vec.new()
+    chain.push(der.to_vec())
+    Fixture { roots, chain }
+}
+
+priv fn checked(f: Fixture, host: str, opts: veil.pki.VerifyOptions) -> Result<veil.pki.Cert, veil.pki.Error> {
+    try veil.pki.verify_chain(f.chain, .Some(host.clone()), f.roots, opts)
+}
+
+priv fn error_is(r: Result<veil.pki.Cert, veil.pki.Error>, want: veil.pki.Error) -> bool {
+    match r {
+        .Err(e) => e == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn build_ocsp_der(single_status_tag: u8, single_status_body: [u8]) -> Vec<u8> fails { veil.pki.Error } {
+    let cert_id = wrapped(48u8, b"\x30\x05\x06\x01\x00\x05\x00\x04\x01\x00\x04\x01\x00\x02\x01\x01")
+    let single_body = cert_id
+    append_encoded(mut single_body, wrapped(single_status_tag, single_status_body))
+    append_encoded(mut single_body, time_der(1700000000i64)?)
+    let responses = wrapped(48u8, wrapped(48u8, single_body))
+
+    let tbs_body = wrapped(0xa2u8, wrapped(4u8, [1u8; 20]))
+    append_encoded(mut tbs_body, time_der(1700000123i64)?)
+    append_encoded(mut tbs_body, responses)
+
+    let basic_body = wrapped(48u8, tbs_body)
+    append_encoded(mut basic_body, wrapped(48u8, b"\x06\x03\x2b\x65\x70"))
+    let sig_bits = signet.encoding.DerBuf.new()
+    sig_bits.write_bit_string_bytes([0xabu8; 64])
+    append_encoded(mut basic_body, sig_bits.into_bytes())
+    let basic_der = wrapped(48u8, basic_body)
+
+    let resp_bytes = signet.encoding.DerBuf.new()
+    resp_bytes.write_oid(b"\x2b\x06\x01\x05\x05\x07\x30\x01\x01")
+    resp_bytes.write_octet_string(basic_der)
+
+    let outer = wrapped(0x0au8, [0u8])
+    append_encoded(mut outer, wrapped(0xa0u8, wrapped(48u8, resp_bytes.into_bytes())))
+    wrapped(48u8, outer)
+}
+
+test "both signing algorithms authenticate three distinct keys and transcript bytes" {
+    for ec in [false, true] {
+        let f = fixture(sample_spec("root", "root", true), sample_spec("middle", "root", true), sample_leaf("*.example.com"), ec)?
+        let opts = veil.pki.VerifyOptions.chrome_server(1700000000i64)
+        let leaf = veil.pki.verify_chain(f.chain, .Some("WWW.Example.com"), f.roots, opts)?
+        assert leaf.validity.not_before == -1000000000i64
+        assert leaf.validity.not_after == 3000000000i64
+        let k = sample_key(3u8, ec)
+        let sig = veil.pki.sign_tls(k, b"context and transcript")?
+        veil.pki.verify_transcript_signature(leaf.spki, veil.pki.tls_scheme(k), b"context and transcript", sig)?
+        let bad = try veil.pki.verify_transcript_signature(leaf.spki, veil.pki.tls_scheme(k), b"different transcript", sig)
+        assert bad is .Err(.InvalidSignature)
+        let none = veil.pki.TrustStore.new()
+        let untrusted = try veil.pki.verify_chain(f.chain, .None, none, opts)
+        assert error_is(untrusted, .UntrustedIssuer)
+        f.chain[0][f.chain[0].len() - 1u64] ^= 1u8
+        assert error_is(checked(f, "www.example.com", opts), .InvalidSignature)
+    }
+}
+
+test "only a complete leftmost wildcard matches one DNS label" {
+    let k = sample_key(3u8, false)
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    for pattern in ["*", "*.com", "f*.example.com", "*.example.com"] {
+        let spec = sample_leaf(pattern)
+        let f = pinned(veil.pki.build_x509_der(spec, k, k)?)?
+        for host in ["foo.example.com", "x.foo.example.com", "example.com", "common.example"] {
+            let got = checked(f, host, opts)
+            if pattern == "*.example.com" && host == "foo.example.com" {
+                assert got is .Ok(_)
+            } else {
+                assert error_is(got, .HostnameMismatch)
+            }
+        }
+    }
+    let no_san = pinned(veil.pki.build_x509_der(sample_leaf(""), k, k)?)?
+    assert error_is(checked(no_san, "common.example", opts), .MissingSubjectAltName)
+}
+
+test "localhost pins IPv4 and IPv6 bytes and restricts EKU time and SCT" {
+    let (der, _) = veil.pki.localhost_self_signed_ed25519([7u8; 32], 1000i64)?
+    let f = pinned(der)?
+    let opts = veil.pki.VerifyOptions.chrome_server(1000i64)
+    for host in ["localhost", "127.0.0.1", "0:0:0:0:0:0:0:1"] {
+        assert checked(f, host, opts) is .Ok(_)
+    }
+    assert error_is(checked(f, "localhost", veil.pki.VerifyOptions.chrome_client(1000i64)), .InvalidExtendedKeyUsage)
+    assert error_is(checked(f, "127.0.0.2", opts), .HostnameMismatch)
+    assert error_is(checked(f, "localhost", veil.pki.VerifyOptions.chrome_server(699i64)), .NotYetValid)
+    assert error_is(checked(f, "localhost", veil.pki.VerifyOptions.chrome_server(87401i64)), .Expired)
+    opts.require_sct = true
+    assert error_is(checked(f, "localhost", opts), .MissingSct)
+}
+
+test "a valid signature cannot replace CA authority or bypass path length" {
+    let root = sample_spec("root", "root", true)
+    let mid = sample_spec("middle", "root", true)
+    let leaf = sample_leaf("dns.test")
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    mid.is_ca = false
+    let f = fixture(root, mid, leaf, false)?
+    assert error_is(checked(f, "dns.test", opts), .NotACa)
+    mid.is_ca = true
+    mid.key_cert_sign = false
+    let g = fixture(root, mid, leaf, false)?
+    assert error_is(checked(g, "dns.test", opts), .MissingKeyUsage)
+    mid.key_cert_sign = true
+    root.path_len = .Some(0u32)
+    let h = fixture(root, mid, leaf, false)?
+    assert error_is(checked(h, "dns.test", opts), .PathLengthExceeded)
+}
+
+test "DNS constraints intersect across issuers and include unrequested SANs" {
+    let root = sample_spec("root", "root", true)
+    let mid = sample_spec("middle", "root", true)
+    let leaf = sample_leaf("a.example.com")
+    root.permitted.push(.Dns { pattern: "example.com" })
+    mid.excluded.push(.Dns { pattern: ".bad.example.com" })
+    let f = fixture(root, mid, leaf, false)?
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    assert checked(f, "a.example.com", opts) is .Ok(_)
+    opts.max_name_constraint_checks = 1u64
+    assert error_is(checked(f, "a.example.com", opts), .NameConstraintBudgetExceeded)
+    opts.max_name_constraint_checks = 10u64
+    leaf.sans.push(.Dns { name: "unrelated.com" })
+    let g = fixture(root, mid, leaf, false)?
+    assert error_is(checked(g, "a.example.com", opts), .NameConstraintViolation)
+    leaf.sans[1] = .Dns { name: "x.bad.example.com" }
+    let h = fixture(root, mid, leaf, false)?
+    assert error_is(checked(h, "a.example.com", opts), .NameConstraintViolation)
+}
+
+test "permitted IPv4 and IPv6 networks cannot override an excluded subnet" {
+    let mid = sample_spec("middle", "root", true)
+    let leaf = sample_leaf("dns.test")
+    let root = sample_spec("root", "root", true)
+    let a = [10u8, 2u8, 3u8, 4u8]
+    let v = [0u8; 16]
+    v[0] = 0x20u8
+    v[1] = 1u8
+    let m = [0u8; 16]
+    m[0] = 255u8
+    m[1] = 255u8
+    root.permitted.push(.Ip4Cidr { addr: a, mask: [255u8, 0u8, 0u8, 0u8] })
+    root.permitted.push(.Ip6Cidr { addr: v, mask: m })
+    leaf.sans.push(.Ip4 { addr: a })
+    leaf.sans.push(.Ip6 { addr: v })
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    let f = fixture(root, mid, leaf, false)?
+    assert checked(f, "10.2.3.4", opts) is .Ok(_)
+    assert checked(f, "2001::", opts) is .Ok(_)
+    mid.excluded.push(.Ip6Cidr { addr: v, mask: m })
+    let g = fixture(root, mid, leaf, false)?
+    assert error_is(checked(g, "10.2.3.4", opts), .NameConstraintViolation)
+    mid.excluded = Vec.new()
+    mid.excluded.push(.Ip4Cidr { addr: a, mask: [255u8; 4] })
+    let h = fixture(root, mid, leaf, false)?
+    assert error_is(checked(h, "2001::", opts), .NameConstraintViolation)
+}
+
+test "malformed SAN and unknown critical extension fail during decoding" {
+    let k = sample_key(3u8, false)
+    let der = veil.pki.build_x509_der(sample_leaf("www.test"), k, k)?
+    let at = std.bytes.find(der, 0u64, der.len(), b"www.test")
+    assert at < der.len()
+    for invalid in [0u8, 10u8, 32u8, 127u8] {
+        let b = der.clone()
+        b[at] = invalid
+        assert error_is(try veil.pki.Cert.from_der(b), .MalformedDer)
+    }
+    let pos = std.bytes.find(der, 0u64, der.len(), b"\x55\x1d\x13")
+    assert pos < der.len()
+    der[pos + 2u64] = 120u8
+    assert error_is(try veil.pki.Cert.from_der(der), .UnknownCriticalExtension)
+}
+
+test "PEM bundles preserve order and cannot partially change trust" {
+    let (a, _) = veil.pki.localhost_self_signed_ed25519([1u8; 32], 1000i64)?
+    let (b, _) = veil.pki.localhost_self_signed_ed25519([2u8; 32], 1000i64)?
+    let pem = signet.encoding.pem_encode_alloc(b"CERTIFICATE", a)?
+    append_encoded(mut pem, signet.encoding.pem_encode_alloc(b"CERTIFICATE", b)?)
+    let chain = veil.pki.parse_pem_cert_chain(pem)?
+    assert chain.len() == 2u64
+    assert chain[0].eq(a) && chain[1].eq(b)
+    let roots = veil.pki.TrustStore.new()
+    roots.add_pem_bundle(pem)?
+    assert roots.len() == 2u64
+    append_encoded(mut pem, b"-----BEGIN CERTIFICATE-----\n")
+    let bad = try roots.add_pem_bundle(pem)
+    assert bad is .Err(.MalformedPem)
+    assert roots.len() == 2u64
+}
+
+test "SCT presence requires a complete serialized v1 entry and parses fields" {
+    let list = Vec.filled(52u64, 0u8)
+    list[1] = 50u8
+    list[3] = 48u8
+    list[5] = 0x5au8
+    list[44] = 0x77u8
+    list[47] = 4u8
+    list[48] = 3u8
+    list[50] = 1u8
+    list[51] = 9u8
+    let parsed = veil.pki.parse_sct_list(list)?
+    assert parsed.len() == 1u64
+    assert parsed[0].log_id[0] == 0x5au8
+    assert parsed[0].timestamp_ms == 0x77u64
+    assert parsed[0].hash_alg == 4u8 && parsed[0].sig_alg == 3u8
+    assert parsed[0].signature.eq([9u8])
+
+    let leaf = sample_leaf("ct.example")
+    leaf.sct_list = .Some(list.clone())
+    let f = fixture(sample_spec("root", "root", true), sample_spec("middle", "root", true), leaf, false)?
+    let opts = veil.pki.VerifyOptions.chrome_server(0i64)
+    opts.require_sct = true
+    assert checked(f, "ct.example", opts) is .Ok(_)
+    list[50] = 2u8
+    assert (try veil.pki.parse_sct_list(list)) is .Err(.MalformedSct)
+    leaf.sct_list = .Some(move list)
+    let k = sample_key(3u8, false)
+    assert (try veil.pki.build_x509_der(leaf, k, k)) is .Err(.MalformedDer)
+}
+
+test "OCSP stapling parser accepts good responses and fails closed on revocation" {
+    let good_der = build_ocsp_der(0x80u8, [])?
+    let summary = veil.pki.parse_ocsp_response(good_der)?
+    assert summary.status == .Good
+    assert summary.produced_at_unix == 1700000123i64
+
+    let unknown_der = build_ocsp_der(0x82u8, [])?
+    let unknown = veil.pki.parse_ocsp_response(unknown_der)?
+    assert unknown.status == .Unknown
+
+    let revoked_der = build_ocsp_der(0xa1u8, time_der(1699999999i64)?)?
+    assert (try veil.pki.parse_ocsp_response(revoked_der)) is .Err(.OcspRevoked)
+    assert (try veil.pki.parse_ocsp_response(b"\x30\x03\x0a\x01\x01")) is .Err(.MalformedOcsp)
+}
+
+test "P384 transcript verification binds scheme and DER signature" {
+    let sk = [0u8; 48]
+    sk[47] = 9u8
+    let pk = veil.pki.SubjectPublicKey.P384 { sec1: signet.curve.p384_public_key(sk)?.to_vec() }
+    let rs = signet.curve.p384_ecdsa_sign_sha384(sk, b"tls transcript")?
+    let der = [0u8; 104]
+    let length = signet.encoding.ecdsa_sig_to_der(rs, 48u64, mut der)?
+    veil.pki.verify_transcript_signature(pk, 0x0503u16, b"tls transcript", der[0..length])?
+    assert (try veil.pki.verify_transcript_signature(pk, 0x0403u16, b"tls transcript", der[0..length])) is .Err(.InvalidSignature)
+    assert (try veil.pki.verify_transcript_signature(pk, 0x0503u16, b"tls transcript", rs)) is .Err(.InvalidSignature)
+}
+
+test "TLS RSA-PSS schemes require the selected digest and its exact salt length" {
+    let n = signet.encoding.hex_decode_alloc(b"c5062b58d8539c765e1e5dbaf14cf75dd56c2e13105fecfd1a930bbb5948ff328f126abe779359ca59bca752c308d281573bc6178b6c0fef7dc445e4f826430437b9f9d790581de5749c2cb9cb26d42b2fee15b6b26f09c99670336423b86bc5bec71113157be2d944d7ff3eebffb28413143ea36755db0ae62ff5b724eecb3d316b6bac67e89cacd8171937e2ab19bd353a89acea8c36f81c89a620d5fd2effea896601c7f9daca7f033f635a3a943331d1b1b4f5288790b53af352f1121ca1bef205f40dc012c412b40bdd27585b946466d75f7ee0a7f9d549b4bece6f43ac3ee65fe7fd37123359d9f1a850ad450aaf5c94eb11dea3fc0fc6e9856b1805ef")?
+    let e = b"\x86\xc9\x4f".to_vec()
+    let d = signet.encoding.hex_decode_alloc(b"49e5786bb4d332f94586327bde088875379b75d128488f08e574ab4715302a87eea52d4c4a23d8b97af7944804337c5f55e16ba9ffafc0c9fd9b88eca443f39b7967170ddb8ce7ddb93c6087c8066c4a95538a441b9dc80dc9f7810054fd1e5c9d0250c978bb2d748abe1e9465d71a8165d3126dce5db2adacc003e9062ba37a54b63e5f49a4eafebd7e4bf5b0a796c2b3a950fa09c798d3fa3e86c4b62c33ba9365eda054e5fe74a41f21b595026acf1093c90a8c71722f91af1ed29a41a2449a320fc7ba3120e3e8c3e4240c04925cc698ecd66c7c906bdf240adad972b4dff4869d400b5d13e33eeba38e075e872b0ed3e91cc9c283867a4ffc3901d2069f")?
+    let signer = signet.rsa.PrivateKey.from_components(n, e, d)?
+    defer signer.wipe()
+    let public_bytes = signet.encoding.pkcs1_encode_rsa_public(n, e)
+    let pk = veil.pki.SubjectPublicKey.Rsa { n, e }
+    let schemes = [0x0804u16, 0x0805u16, 0x0806u16]
+    let hashes = [signet.hash.Algorithm.Sha256, .Sha384, .Sha512]
+    let salt = [42u8; 64]
+    let sig = [0u8; 256]
+    for i in 0u64..3u64 {
+        let hash = hashes[i]
+        let _ = signet.rsa.rsa_pss_sign(signer, hash, b"transcript", salt[0..hash.output_len()], mut sig)?
+        veil.pki.verify_transcript_signature(pk, schemes[i], b"transcript", sig)?
+        veil.pki.verify_transcript_signature(pk, schemes[i] + 5u16, b"transcript", sig)?
+        let sha_oid = b"\x60\x86\x48\x01\x65\x03\x04\x02\x01".to_vec()
+        sha_oid[8] += i.to_u8()
+        let hash_id = wrapped(48u8, wrapped(6u8, sha_oid))
+        let mgf_id = wrapped(6u8, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08")
+        append_encoded(mut mgf_id, hash_id)
+        let params = wrapped(0xa0u8, hash_id)
+        append_encoded(mut params, wrapped(0xa1u8, wrapped(48u8, mgf_id)))
+        append_encoded(mut params, wrapped(0xa2u8, [2u8, 1u8, hash.output_len().to_u8()]))
+        let alg_body = wrapped(6u8, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a")
+        append_encoded(mut alg_body, wrapped(48u8, params))
+        let alg = wrapped(48u8, alg_body)
+        let tb = b"\xa0\x03\x02\x01\x02\x02\x01\x01".to_vec()
+        append_encoded(mut tb, alg)
+        append_encoded(mut tb, cn_der("pss"))
+        let validity = time_der(-1i64)?
+        append_encoded(mut validity, time_der(1i64)?)
+        append_encoded(mut tb, wrapped(48u8, validity))
+        append_encoded(mut tb, cn_der("pss"))
+        let bits = signet.encoding.DerBuf.new()
+        bits.write_bit_string_bytes(public_bytes)
+        let spki = alg.clone()
+        append_encoded(mut spki, bits.into_bytes())
+        append_encoded(mut tb, wrapped(48u8, spki))
+        append_encoded(mut tb, make_leaf_exts("pss.test"))
+        let cert = wrapped(48u8, tb)
+        let certificate_sig = [0u8; 256]
+        let _ = signet.rsa.rsa_pss_sign(signer, hash, cert, salt[0..hash.output_len()], mut certificate_sig)?
+        append_encoded(mut cert, alg)
+        let signature = signet.encoding.DerBuf.new()
+        signature.write_bit_string_bytes(certificate_sig)
+        append_encoded(mut cert, signature.into_bytes())
+        let chain = pinned(wrapped(48u8, cert))?
+        let leaf = veil.pki.verify_chain(chain.chain, .Some("pss.test"), chain.roots, veil.pki.VerifyOptions.chrome_server(0i64))?
+        leaf.verify_transcript_signature(schemes[i] + 5u16, b"transcript", sig)?
+        assert (try leaf.verify_transcript_signature(schemes[i], b"transcript", sig)) is .Err(.InvalidSignature)
+        let _ = signet.rsa.rsa_pss_sign(signer, hash, b"transcript", salt[0..8], mut sig)?
+        assert (try veil.pki.verify_transcript_signature(pk, schemes[i], b"transcript", sig)) is .Err(.InvalidSignature)
+    }
+}
+
+test "RSA strength excludes leading zero octets and counts the top bit" {
+    let n = Vec.filled(257u64, 0xffu8)
+    n[0] = 0u8
+    n[1] = 127u8
+    let key = veil.pki.SubjectPublicKey.Rsa { n, e: b"\x01\x00\x01".to_vec() }
+    assert (try veil.pki.verify_transcript_signature(key, 0x0804u16, b"msg", b"")) is .Err(.WeakRsaModulus)
+}
+
+test "RSA SHA1 and MD5 certificates do not enter the trust store" {
+    let k = sample_key(1u8, false)
+    let cert = veil.pki.Cert.from_der(veil.pki.build_x509_der(sample_leaf("x.test"), k, k)?)?
+    for id in [4u8, 5u8] {
+        let alg = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x00\x05\x00".to_vec()
+        alg[12] = id
+        let outer = cert.tbs_der.clone()
+        append_encoded(mut outer, alg)
+        append_encoded(mut outer, b"\x03\x02\x00\x00")
+        assert error_is(try veil.pki.Cert.from_der(wrapped(48u8, outer)), .UnsupportedSignatureAlgorithm)
+    }
+}
+
+test "RFC 8879 enforces declared size across Zlib Brotli and Zstd" {
+    let b = Vec.filled(8192u64, 0x41u8)
+    for alg in [veil.pki.CertCompressionAlg.Zlib, .Brotli, .Zstd] {
+        assert veil.pki.CertCompressionAlg.from_id(alg.id()) is .Some(v) && v == alg
+        let z = veil.pki.compress_certificate_body(alg, b)?
+        assert veil.pki.decompress_certificate_body(alg, z, 8192u32, 8192u64)?.eq(b)
+        let oversized = try veil.pki.decompress_certificate_body(alg, z, 8192u32, 8191u64)
+        assert oversized is .Err(.DecompressionLimitExceeded)
+        let small = try veil.pki.decompress_certificate_body(alg, z, 1u32, 1u64)
+        assert small is .Err(_)
+        let long = try veil.pki.decompress_certificate_body(alg, z, 8193u32, veil.pki.DEFAULT_MAX_CERT_UNCOMPRESSED)
+        assert long is .Err(.DecompressionFailed)
+    }
+}

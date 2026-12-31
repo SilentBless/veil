@@ -1,0 +1,11 @@
+Package {
+    name: "tests.browser"
+    version: "0.1.0"
+    caps: []
+    test_deps: [
+        Dep { name: "veil.tls", caps: [] }
+        Dep { name: "veil.quic", caps: [] }
+        Dep { name: "veil.http", caps: [] }
+        Dep { name: "veil.browser", caps: [] }
+    ]
+}

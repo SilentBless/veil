@@ -1,0 +1,582 @@
+namespace veil.tls
+
+const CLIENT_AUTH_SCHEMES: [u16; 9] = [
+    0x0403u16, 0x0503u16, 0x0804u16, 0x0805u16,
+    0x0806u16, 0x0807u16, 0x0809u16, 0x080au16, 0x080bu16,
+]
+
+pub struct ServerEngine {
+    cfg: ServerConfig
+    rand: ServerRandomMaterial
+    state: HandshakeState
+    initial: Option<ClientHelloMsg> = .None
+    counter: u64 = 0u64
+    ech_recipient: Option<signet.hpke.RecipientContext> = .None
+}
+
+pub fn ServerEngine.new(cfg: ServerConfig, rand: ServerRandomMaterial) -> ServerEngine {
+    let config = cfg.clone()
+    config.verify_opts.purpose = .ClientAuth
+    ServerEngine {
+        cfg: move config,
+        rand: rand.clone(),
+        state: HandshakeState.new(),
+    }
+}
+
+fn pick_suite(ids: [u16]) -> CipherSuite fails { Error } {
+    for id in ids {
+        if CipherSuite.from_id(id) is .Some(s) {
+            return s
+        }
+    }
+    fail handshake_failure()
+}
+
+fn pick_group(groups: [NamedGroup], offer: [u16]) -> NamedGroup fails { Error } {
+    for g in groups {
+        if has_word(offer, g.id()) {
+            return g
+        }
+    }
+    fail handshake_failure()
+}
+
+fn stable_exts(exts: [RawExtension]) -> Vec<RawExtension> {
+    let v: Vec<RawExtension> = Vec.new()
+    for x in exts {
+        let dynamic_ext = x.ext_type == EXT_KEY_SHARE
+            || x.ext_type == EXT_COOKIE
+            || x.ext_type == EXT_PADDING
+            || x.ext_type == EXT_EARLY_DATA
+            || x.ext_type == EXT_PRE_SHARED_KEY
+            || x.ext_type == EXT_ECH
+        if !dynamic_ext {
+            v.push(x.clone())
+        }
+    }
+    v
+}
+
+fn validate_second(first: ClientHelloMsg, ch: ClientHelloMsg, cookie: [u8]) fails { Error } {
+    if !first.random[0..32].eq(ch.random)
+        || !first.legacy_session_id.view_of().eq(ch.legacy_session_id.view_of())
+        || !first.cipher_suites.view_of().eq(ch.cipher_suites.view_of())
+        || !decode_cookie(required_ext(ch.extensions.view_of(), EXT_COOKIE)?)?.view_of().eq(cookie) {
+        fail illegal()
+    }
+    let a = encode_extensions(stable_exts(first.extensions.view_of()).view_of())?
+    let b = encode_extensions(stable_exts(ch.extensions.view_of()).view_of())?
+    if !a.view_of().eq(b.view_of()) || ext_data(ch.extensions.view_of(), EXT_EARLY_DATA) is .Some(_) {
+        fail illegal()
+    }
+    if ext_data(ch.extensions.view_of(), EXT_PRE_SHARED_KEY) is .Some(p) {
+        let old = decode_offered_psks(required_ext(first.extensions.view_of(), EXT_PRE_SHARED_KEY)?)?
+        let next = decode_offered_psks(p)?
+        let i = 0u64
+        for id in next.identities {
+            while i < old.identities.len()
+                && !old.identities[i].identity.view_of().eq(id.identity.view_of()) {
+                i += 1u64
+            }
+            if i == old.identities.len() {
+                fail illegal()
+            }
+            i += 1u64
+        }
+    }
+}
+
+fn ServerEngine.server_hello(
+    e: ServerEngine,
+    ch: ClientHelloMsg,
+    random: [u8; 32],
+    exts: [RawExtension],
+) -> Vec<u8> fails { Error } {
+    encode_server_hello(ServerHelloMsg {
+        legacy_version: LEGACY_TLS12_VERSION,
+        random,
+        legacy_session_id_echo: ch.legacy_session_id.clone(),
+        cipher_suite: e.state.suite.id(),
+        legacy_compression_method: 0u8,
+        extensions: exts.to_vec(),
+    })?
+}
+
+fn ServerEngine.ticket_key(e: ServerEngine, ch: ClientHelloMsg) -> [u8; 32] fails { Error } {
+    let .Some(stek) = e.cfg.ticket_stek else {
+        fail Error.InvalidState
+    }
+    let name = match ext_data(ch.extensions.view_of(), EXT_SERVER_NAME) {
+        .Some(n) => n,
+        .None => b"",
+    }
+    signet.mac.hmac_sha256(stek, name).to_bytes()
+}
+
+fn ServerEngine.resolve_psk(
+    e: ServerEngine,
+    ch: ClientHelloMsg,
+    wire: [u8],
+) -> Option<(u16, Vec<u8>)> fails { Error } {
+    let .Some(raw) = ext_data(ch.extensions.view_of(), EXT_PRE_SHARED_KEY) else {
+        return .None
+    }
+    let offered = decode_offered_psks(raw)?
+    let modes = decode_psk_key_exchange_modes(required_ext(
+        ch.extensions.view_of(),
+        EXT_PSK_KEY_EXCHANGE_MODES,
+    )?)?
+    let dhe = false
+    for m in modes {
+        if m == 1u8 {
+            dhe = true
+        }
+    }
+    if !dhe || e.cfg.ticket_stek is .None || e.cfg.client_ca_roots is .Some(_) {
+        return .None
+    }
+    let stek = e.ticket_key(ch)?
+    let tr = e.state.transcript.clone()
+    tr.update(wire[0..wire.len() - offered.binders_wire_len])
+    for i in 0u64..offered.identities.len() {
+        let .Ok(opened) = (try open_stateless_ticket(
+            stek,
+            offered.identities[i].identity.view_of(),
+            e.cfg.now_ms,
+        )) else {
+            continue
+        }
+        let (suite, psk, alpn) = opened
+        if suite.hash_len() != e.state.suite.hash_len() || alpn != e.state.alpn {
+            wipe_vec(mut psk)
+            continue
+        }
+        let ks = KeySchedule.new_early(suite, .Some(psk.view_of()))?
+        let key = ks.derive_binder_key(true)?
+        ks.wipe()
+        verify_finished_ct(
+            suite.hash_alg(),
+            key.view_of(),
+            tr.current_hash().view_of(),
+            offered.binders[i].view_of(),
+        )?
+        wipe_vec(mut key)
+        tr.wipe()
+        return .Some((i.to_u16(), move psk))
+    }
+    tr.wipe()
+    .None
+}
+
+fn ServerEngine.build_retry_configs_wire(e: ServerEngine) -> Option<Vec<u8>> fails { Error } {
+    if e.cfg.ech_keys.len() == 0u64 {
+        return .None
+    }
+    let configs: Vec<EchConfig> = Vec.with_capacity(e.cfg.ech_keys.len())
+    for k in e.cfg.ech_keys {
+        configs.push(k.config.clone())
+    }
+    .Some(encode_ech_config_list(configs.view_of())?)
+}
+
+fn ServerEngine.hello(mut e: ServerEngine, mut o: EngineStepOutput, outer_wire: [u8]) fails { Error } {
+    let outer_ch = decode_client_hello(outer_wire[4..outer_wire.len()])?
+    let is_second_ch = e.state.retry is .Some(_)
+    let client_offered_outer_ech = ext_data(outer_ch.extensions.view_of(), EXT_ECH) is .Some(_)
+
+    // RFC 9849 §7: attempt ECH decryption if configured (or enforce ECH continuation after HRR).
+    let active_ch = outer_ch.clone()
+    let active_wire = outer_wire.to_vec()
+    if is_second_ch && e.state.ech_accepted {
+        let prev_rec = move e.ech_recipient
+        e.ech_recipient = .None
+        let .Some((inner_ch, next_rec)) = try_open_ech_client_hello(
+            outer_ch,
+            e.cfg.ech_keys.view_of(),
+            move prev_rec,
+            true,
+        )? else {
+            fail illegal()
+        }
+        next_rec.wipe()
+        active_wire = frame_bytes(HS_CLIENT_HELLO, encode_client_hello(inner_ch)?.view_of())?
+        active_ch = move inner_ch
+    } else if !is_second_ch && client_offered_outer_ech {
+        let prev_rec = move e.ech_recipient
+        e.ech_recipient = .None
+        if try_open_ech_client_hello(
+            outer_ch,
+            e.cfg.ech_keys.view_of(),
+            move prev_rec,
+            false,
+        )? is .Some((inner_ch, rec)) {
+            e.state.ech_accepted = true
+            o.ech_accepted = true
+            e.ech_recipient = .Some(move rec)
+            active_wire = frame_bytes(HS_CLIENT_HELLO, encode_client_hello(inner_ch)?.view_of())?
+            active_ch = move inner_ch
+        }
+    }
+
+    let obs = observe_client_hello(active_ch, e.cfg.quic_transport_params is .Some(_))?
+    if active_ch.legacy_version != LEGACY_TLS12_VERSION
+        || !active_ch.legacy_compression_methods.view_of().eq([0u8])
+        || !has_word(obs.supported_versions.view_of(), 0x0304u16) {
+        fail Error.ProtocolAlert { alert: .ProtocolVersion }
+    }
+    let suite = pick_suite(active_ch.cipher_suites.view_of())?
+    let group = pick_group(e.cfg.supported_groups.view_of(), obs.supported_groups.view_of())?
+    let shares = decode_key_share_client(required_ext(active_ch.extensions.view_of(), EXT_KEY_SHARE)?)?
+    let peer: Option<u64> = .None
+    let groups: Set<u16> = Set.new()
+    for i in 0u64..shares.len() {
+        let id = shares[i].group
+        if !groups.insert(id) || (!has_word(obs.supported_groups.view_of(), id) && !is_grease_u16(id)) {
+            fail illegal()
+        }
+        if id == group.id() {
+            peer = .Some(i)
+        }
+    }
+
+    if e.state.retry is .Some(g) {
+        let .Some(first) = e.initial else {
+            fail Error.InvalidState
+        }
+        validate_second(first, active_ch, e.rand.cookie)?
+        if shares.len() != 1u64 || g != group || suite != e.state.suite {
+            fail illegal()
+        }
+    } else {
+        if ext_data(active_ch.extensions.view_of(), EXT_COOKIE) is .Some(_) {
+            fail illegal()
+        }
+        e.initial = .Some(active_ch.clone())
+        e.state.suite = suite
+        e.state.transcript = Transcript.for_suite(suite)
+    }
+
+    o.observed_client_hello = .Some(obs.clone())
+    let exts = [
+        extension(EXT_SUPPORTED_VERSIONS, encode_supported_version_server(0x0304u16)?),
+    ].to_vec()
+
+    let .Some(raw_key) = peer else {
+        if e.state.retry is .Some(_) {
+            fail unexpected()
+        }
+        e.state.retry = .Some(group)
+        exts.push(extension(EXT_KEY_SHARE, encode_key_share_hrr(group.id())?))
+        exts.push(extension(EXT_COOKIE, encode_cookie(e.rand.cookie)?))
+        e.state.transcript.update(active_wire.view_of())
+        e.state.transcript.roll_for_hrr()
+        if e.state.ech_accepted {
+            let placeholder_exts = exts.clone()
+            placeholder_exts.push(extension(EXT_ECH, [0u8; 8].to_vec()))
+            let zero_hrr = frame_bytes(
+                HS_SERVER_HELLO,
+                e.server_hello(active_ch, HELLO_RETRY_REQUEST_RANDOM, placeholder_exts.view_of())?.view_of(),
+            )?
+            let conf = compute_ech_accept_confirmation(
+                e.state.suite,
+                active_ch.random,
+                e.state.transcript,
+                zero_hrr.view_of(),
+                true,
+            )?
+            exts.push(extension(EXT_ECH, conf.to_vec()))
+        }
+        let retry = e.server_hello(active_ch, HELLO_RETRY_REQUEST_RANDOM, exts.view_of())?
+        e.state.emit(mut o, .Initial, HS_SERVER_HELLO, retry.view_of())?
+        return
+    }
+
+    // No HRR needed (or second CH completed): release any ECH recipient context.
+    let rec_done = move e.ech_recipient
+    e.ech_recipient = .None
+    if move rec_done is .Some(ctx) {
+        ctx.wipe()
+    }
+
+    let ee: Vec<RawExtension> = Vec.new()
+    for name in e.cfg.alpn_protocols {
+        if has_protocol(obs.alpn_protocols.view_of(), name) {
+            e.state.alpn = .Some(name.clone())
+            ee.push(extension(EXT_ALPN, encode_alpn([name.clone()])?))
+            break
+        }
+    }
+    if e.state.alpn is .None
+        && ext_data(active_ch.extensions.view_of(), EXT_ALPN) is .Some(_)
+        && e.cfg.alpn_protocols.len() != 0u64 {
+        fail Error.ProtocolAlert { alert: .NoApplicationProtocol }
+    }
+    if e.cfg.alps_settings is .Some(settings) && e.state.alpn is .Some(proto) {
+        if has_protocol(obs.alps_protocols.view_of(), proto) {
+            let alps_id = if obs.alps_use_new_codepoint { EXT_ALPS } else { EXT_ALPS_OLD }
+            ee.push(extension(alps_id, encode_alps_settings(settings.view_of())))
+        }
+    }
+    if e.cfg.quic_transport_params is .Some(tp) {
+        o.peer_quic_tp = .Some(required_ext(active_ch.extensions.view_of(), EXT_QUIC_TRANSPORT_PARAMS)?.to_vec())
+        if e.state.alpn is .None {
+            fail Error.ProtocolAlert { alert: .NoApplicationProtocol }
+        }
+        ee.push(extension(EXT_QUIC_TRANSPORT_PARAMS, tp))
+    }
+    if obs.record_size_limit is .Some(limit) {
+        o.peer_record_size_limit = .Some(limit)
+        ee.push(extension(EXT_RECORD_SIZE_LIMIT, encode_record_size_limit(16385u16)?))
+    }
+    if !e.state.ech_accepted && client_offered_outer_ech {
+        if e.build_retry_configs_wire()? is .Some(retry_wire) {
+            ee.push(extension(EXT_ECH, retry_wire))
+        }
+    }
+
+    let psk = e.resolve_psk(active_ch, active_wire.view_of())?
+    let secret: Vec<u8> = Vec.new()
+    if psk is .Some((index, k)) {
+        secret = k.clone()
+        exts.push(extension(EXT_PRE_SHARED_KEY, encode_selected_identity(index)?))
+        e.state.resumed = true
+    }
+    let key: Option<[u8]> = if e.state.resumed {
+        .Some(secret.view_of())
+    } else {
+        .None
+    }
+    let (public, shared) = server_exchange(
+        e.rand.exchange,
+        group,
+        shares[raw_key].key_exchange.view_of(),
+    )?
+    e.rand.exchange.wipe()
+    exts.push(extension(
+        EXT_KEY_SHARE,
+        encode_key_share_server(KeyShareEntry {
+            group: group.id(),
+            key_exchange: public,
+        })?,
+    ))
+
+    e.state.transcript.update(active_wire.view_of())
+    let sh_random = e.rand.random
+    if e.state.ech_accepted {
+        let zero_rand = sh_random
+        for i in 24u64..32u64 {
+            zero_rand[i] = 0u8
+        }
+        let zero_sh = frame_bytes(
+            HS_SERVER_HELLO,
+            e.server_hello(active_ch, zero_rand, exts.view_of())?.view_of(),
+        )?
+        let conf = compute_ech_accept_confirmation(
+            e.state.suite,
+            active_ch.random,
+            e.state.transcript,
+            zero_sh.view_of(),
+            false,
+        )?
+        for i in 0u64..8u64 {
+            sh_random[24u64 + i] = conf[i]
+        }
+    }
+    let sh = e.server_hello(active_ch, sh_random, exts.view_of())?
+    e.state.emit(mut o, .Initial, HS_SERVER_HELLO, sh.view_of())?
+    e.state.install(mut o, shared.view_of(), key, true)?
+    wipe_vec(mut shared)
+    wipe_vec(mut secret)
+
+    let ee_body = encode_encrypted_extensions(EncryptedExtensionsMsg { extensions: ee })?
+    e.state.emit(mut o, .Handshake, HS_ENCRYPTED_EXTENSIONS, ee_body.view_of())?
+    if !e.state.resumed {
+        if e.cfg.client_ca_roots is .Some(_) {
+            let req = CertificateRequestMsg {
+                request_context: Vec.new(),
+                extensions: [
+                    extension(EXT_SIGNATURE_ALGORITHMS, encode_signature_algorithms(CLIENT_AUTH_SCHEMES)?),
+                ].to_vec(),
+            }
+            let req_body = encode_certificate_request(req)?
+            e.state.emit(mut o, .Handshake, HS_CERTIFICATE_REQUEST, req_body.view_of())?
+        }
+        let compression: Option<veil.pki.CertCompressionAlg> = .None
+        if e.cfg.cert_compression is .Some(a) {
+            if has_word(obs.cert_compression_ids.view_of(), a.id()) {
+                compression = .Some(a)
+            }
+        }
+        let leaf_exts: Vec<RawExtension> = Vec.new()
+        if e.cfg.ocsp_staple is .Some(ocsp_der)
+            && ext_data(active_ch.extensions.view_of(), EXT_STATUS_REQUEST) is .Some(_) {
+            leaf_exts.push(extension(
+                EXT_STATUS_REQUEST,
+                encode_ocsp_status_response(ocsp_der.view_of())?,
+            ))
+        }
+        if e.cfg.sct_staple is .Some(sct_wire)
+            && ext_data(active_ch.extensions.view_of(), EXT_SCT) is .Some(_) {
+            leaf_exts.push(extension(EXT_SCT, sct_wire))
+        }
+        send_auth(
+            mut e.state,
+            mut o,
+            e.cfg.cert_chain.view_of(),
+            .Some(e.cfg.signing_key),
+            obs.signature_algorithms.view_of(),
+            compression,
+            leaf_exts.view_of(),
+            true,
+        )?
+    }
+    send_finished(mut e.state, mut o, true)?
+    e.state.application()?
+    e.state.phase = if e.cfg.client_ca_roots is .Some(_) {
+        Phase.ClientCertificate
+    } else {
+        Phase.ClientFinished
+    }
+    o.negotiated_alpn = e.state.alpn.clone()
+}
+
+fn ServerEngine.message(mut e: ServerEngine, mut o: EngineStepOutput, wire: [u8]) fails { Error } {
+    let kind = wire[0]
+    let body = wire[4..wire.len()]
+    if e.state.phase == .Hello && kind == HS_CLIENT_HELLO {
+        e.hello(mut o, wire)?
+        return
+    }
+    if e.state.phase == .ClientCertificate && kind == HS_CERTIFICATE {
+        let .Some(roots) = e.cfg.client_ca_roots else {
+            fail unexpected()
+        }
+        let cert = decode_certificate(body)?
+        if cert.request_context.len() != 0u64 {
+            fail illegal()
+        }
+        if cert.entries.len() == 0u64 {
+            fail Error.ProtocolAlert { alert: .CertificateRequired }
+        }
+        let chain: Vec<Vec<u8>> = Vec.with_capacity(cert.entries.len())
+        for entry in cert.entries {
+            chain.push(entry.cert_der.clone())
+        }
+        let verified = try {
+            veil.pki.verify_chain(chain.view_of(), .None, roots, e.cfg.verify_opts)?
+        } catch {
+            err => fail Error.Pki { kind: err },
+        }
+        e.state.leaf = .Some(move verified)
+        e.state.phase = .ClientSignature
+    } else if e.state.phase == .ClientSignature && kind == HS_CERTIFICATE_VERIFY {
+        check_signature(e.state, body, CLIENT_AUTH_SCHEMES, false)?
+        e.state.phase = .ClientFinished
+    } else if e.state.phase == .ClientFinished && kind == HS_FINISHED {
+        verify_finished_ct(
+            e.state.suite.hash_alg(),
+            e.state.client_hs.view_of(),
+            e.state.transcript.current_hash().view_of(),
+            body,
+        )?
+        e.state.transcript.update(wire)
+        e.state.complete(mut o, true)?
+        return
+    } else {
+        fail unexpected()
+    }
+    e.state.transcript.update(wire)
+}
+
+pub fn ServerEngine.issue_new_session_ticket(mut e: ServerEngine, lifetime_sec: u32) -> Vec<u8> fails { Error } {
+    if e.state.phase != .Connected
+        || e.cfg.ticket_stek is .None
+        || e.cfg.client_ca_roots is .Some(_)
+        || e.counter == 0xffffffffffffffffu64
+        || lifetime_sec > 604800u32 {
+        fail Error.InvalidState
+    }
+    let .Some(ch) = e.initial else {
+        fail Error.InvalidState
+    }
+    let stek = e.ticket_key(ch)?
+    let nonce = [0u8; 24]
+    for i in 0u64..16u64 {
+        nonce[i] = e.rand.ticket_prefix[i]
+    }
+    std.bytes.store_u64_be_slice(mut nonce, 16u64, e.counter)
+    e.counter += 1u64
+    let mask = signet.mac.hmac_sha256(e.rand.age_key, nonce).to_bytes()
+    let age = std.bytes.load_u32_be(mask, 0u64)
+    let psk = derive_ticket_psk(e.state.suite, e.state.master.view_of(), nonce[16..24])?
+    let blob = seal_stateless_ticket(
+        stek,
+        nonce,
+        e.state.suite,
+        psk.view_of(),
+        e.cfg.now_ms,
+        lifetime_sec,
+        e.state.alpn,
+    )?
+    wipe_vec(mut psk)
+    let body = encode_new_session_ticket(NewSessionTicketMsg {
+        ticket_lifetime: lifetime_sec,
+        ticket_age_add: age,
+        ticket_nonce: nonce[16..24].to_vec(),
+        ticket: blob,
+        extensions: Vec.new(),
+    })?
+    frame_bytes(HS_NEW_SESSION_TICKET, body.view_of())?
+}
+
+pub fn ServerEngine.feed(
+    mut e: ServerEngine,
+    level: EncryptionLevel,
+    hs_bytes: [u8],
+) -> EngineStepOutput fails { Error } {
+    let o = EngineStepOutput {}
+    let at = 0u64
+    try {
+        if e.state.phase == .Failed || e.state.level() != level {
+            fail unexpected()
+        }
+        while at < hs_bytes.len() {
+            if e.state.level() != level {
+                fail unexpected()
+            }
+            let .Some(wire) = next_fragment(mut e.state.partial, hs_bytes, mut at) else {
+                break
+            }
+            e.message(mut o, wire.view_of())?
+        }
+    } catch {
+        z => {
+            e.wipe()
+            fail z
+        },
+    }
+    o
+}
+
+pub fn ServerEngine.is_ech_accepted(e: ServerEngine) -> bool {
+    e.state.ech_accepted
+}
+
+pub fn ServerEngine.wipe(mut e: ServerEngine) {
+    e.state.wipe()
+    e.rand.exchange.wipe()
+    signet.wipe(mut e.rand.ticket_prefix)
+    signet.wipe(mut e.rand.age_key)
+    signet.wipe(mut e.rand.cookie)
+    let rec = move e.ech_recipient
+    e.ech_recipient = .None
+    if move rec is .Some(ctx) {
+        ctx.wipe()
+    }
+    for i in 0u64..e.cfg.ech_keys.len() {
+        e.cfg.ech_keys[i].wipe()
+    }
+    e.cfg.ticket_stek = .None
+    e.cfg.signing_key = .Ed25519 { seed: [0u8; 32] }
+}

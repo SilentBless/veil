@@ -1,0 +1,334 @@
+namespace veil.tls
+
+pub const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20u8
+pub const CONTENT_ALERT: u8 = 21u8
+pub const CONTENT_HANDSHAKE: u8 = 22u8
+pub const CONTENT_APPLICATION_DATA: u8 = 23u8
+
+pub const LEGACY_TLS12_VERSION: u16 = 0x0303u16
+pub const LEGACY_TLS10_VERSION: u16 = 0x0301u16
+
+/// RFC 8446 Section 5.1 maximum `TLSPlaintext.fragment` length (`2^14 = 16384`).
+pub const MAX_RECORD_PLAINTEXT: u64 = 16384u64
+/// RFC 8446 Section 5.2 maximum `TLSCiphertext.encrypted_record` length (`2^14 + 256 = 16640`).
+pub const MAX_RECORD_CIPHERTEXT: u64 = 16640u64
+pub const RECORD_HEADER_LEN: u64 = 5u64
+pub const AEAD_TAG_LEN: u64 = 16u64
+pub const DEFAULT_MAX_INNER_PLAINTEXT: u64 = MAX_RECORD_PLAINTEXT + 1u64
+
+@derive(octet.Layout, octet.Fill)
+@octet.be
+priv service OuterRecordWire {
+    fn content_type() -> u8
+    fn legacy_version() -> u16
+    @octet.length_of(payload, limit: 16640) fn length() -> u16
+    fn payload() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service SealedRecordBody {
+    @octet.rest(limit: 16624) fn ciphertext() -> [u8]
+    fn tag() -> [u8; 16]
+}
+
+/// Decoded outer TLS record frame borrowed from a receive buffer.
+@derive(Copy)
+pub struct RawRecordFrame {
+    pub content_type: u8
+    pub legacy_version: u16
+    pub payload_offset: u64
+    pub payload_len: u64
+    pub consumed: u64
+}
+
+/// Parses one outer 5-byte TLS record header from `src` via `octet.Layout`, enforcing RFC 8446 length limits.
+pub fn parse_outer_record(src: [u8], is_encrypted: bool) -> RawRecordFrame fails { Error } {
+    let max_len = if is_encrypted { MAX_RECORD_CIPHERTEXT } else { MAX_RECORD_PLAINTEXT }
+    if src.len() >= 5u64 {
+        let ctype = src[0]
+        if ctype != CONTENT_CHANGE_CIPHER_SPEC
+            && ctype != CONTENT_ALERT
+            && ctype != CONTENT_HANDSHAKE
+            && ctype != CONTENT_APPLICATION_DATA {
+            fail Error.ProtocolAlert { alert: .UnexpectedMessage }
+        }
+        let raw_len = ((src[3].to_u16() << 8) | src[4].to_u16()).to_u64()
+        if raw_len > max_len {
+            fail Error.ProtocolAlert { alert: .RecordOverflow }
+        }
+    }
+    let (view, _) = OuterRecordWire.read(src) catch {
+        octet.Error.NeedMore { .. } => fail Error.NeedMore,
+        octet.Error.TooLong { .. } => fail Error.ProtocolAlert { alert: .RecordOverflow },
+        _ => fail Error.ProtocolAlert { alert: .DecodeError },
+    }
+    let ctype = view.content_type()
+    if ctype != CONTENT_CHANGE_CIPHER_SPEC
+        && ctype != CONTENT_ALERT
+        && ctype != CONTENT_HANDSHAKE
+        && ctype != CONTENT_APPLICATION_DATA {
+        fail Error.ProtocolAlert { alert: .UnexpectedMessage }
+    }
+    let plen = view.payload().len()
+    if plen > max_len {
+        fail Error.ProtocolAlert { alert: .RecordOverflow }
+    }
+    RawRecordFrame {
+        content_type: ctype,
+        legacy_version: view.legacy_version(),
+        payload_offset: 5u64,
+        payload_len: plen,
+        consumed: 5u64 + plen,
+    }
+}
+
+/// Appends an unencrypted `TLSPlaintext` record via `OuterRecordWire.append`.
+pub fn write_plaintext_record(content_type: u8, legacy_version: u16, payload: [u8], mut out: Vec<u8>) -> () fails { Error } {
+    if payload.len() > MAX_RECORD_PLAINTEXT {
+        fail Error.ProtocolAlert { alert: .RecordOverflow }
+    }
+    let _ = try {
+        OuterRecordWire.append(mut out, content_type: content_type, legacy_version: legacy_version, payload: payload)?
+    } catch {
+        _ => fail Error.ProtocolAlert { alert: .RecordOverflow },
+    }
+}
+
+/// Computes RFC 8446 Section 5.3 / RFC 9001 Section 5.3 12-byte AEAD nonce `iv XOR pad96_be(seq)`.
+pub fn make_seq_nonce(iv: [u8; 12], seq: u64) -> [u8; 12] {
+    let nonce = iv
+    nonce[4] ^= ((seq >> 56) & 0xffu64).to_u8()
+    nonce[5] ^= ((seq >> 48) & 0xffu64).to_u8()
+    nonce[6] ^= ((seq >> 40) & 0xffu64).to_u8()
+    nonce[7] ^= ((seq >> 32) & 0xffu64).to_u8()
+    nonce[8] ^= ((seq >> 24) & 0xffu64).to_u8()
+    nonce[9] ^= ((seq >> 16) & 0xffu64).to_u8()
+    nonce[10] ^= ((seq >> 8) & 0xffu64).to_u8()
+    nonce[11] ^= (seq & 0xffu64).to_u8()
+    nonce
+}
+
+/// AEAD seal helper over TLS 1.3 cipher suites (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`) in place.
+pub fn suite_aead_seal_in_place(
+    suite: CipherSuite,
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    mut buf: [u8],
+) -> [u8; 16] fails { Error } {
+    match suite {
+        .Aes128GcmSha256 => {
+            if key.len() != 16u64 { fail Error.CryptoFailure }
+            let k = [0u8; 16]
+            for i in 0u64..16u64 { k[i] = key[i] }
+            let res = try { signet.aead.aes128_gcm_seal_in_place(k, nonce, aad, mut buf)? } catch {
+                _ => {
+                    signet.wipe(mut k)
+                    fail Error.CryptoFailure
+                },
+            }
+            signet.wipe(mut k)
+            res.to_bytes()
+        },
+        .Aes256GcmSha384 => {
+            if key.len() != 32u64 { fail Error.CryptoFailure }
+            let k = [0u8; 32]
+            for i in 0u64..32u64 { k[i] = key[i] }
+            let res = try { signet.aead.aes256_gcm_seal_in_place(k, nonce, aad, mut buf)? } catch {
+                _ => {
+                    signet.wipe(mut k)
+                    fail Error.CryptoFailure
+                },
+            }
+            signet.wipe(mut k)
+            res.to_bytes()
+        },
+        .ChaCha20Poly1305Sha256 => {
+            if key.len() != 32u64 { fail Error.CryptoFailure }
+            let k = [0u8; 32]
+            for i in 0u64..32u64 { k[i] = key[i] }
+            let res = try { signet.aead.chacha20_poly1305_seal_in_place(k, nonce, aad, mut buf)? } catch {
+                _ => {
+                    signet.wipe(mut k)
+                    fail Error.CryptoFailure
+                },
+            }
+            signet.wipe(mut k)
+            res.to_bytes()
+        },
+    }
+}
+
+/// AEAD open helper over TLS 1.3 cipher suites in place (constant-time tag check via `signet.aead`).
+pub fn suite_aead_open_in_place(
+    suite: CipherSuite,
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    mut buf: [u8],
+    tag: [u8; 16],
+) -> () fails { Error } {
+    match suite {
+        .Aes128GcmSha256 => {
+            if key.len() != 16u64 { fail Error.CryptoFailure }
+            let k = [0u8; 16]
+            for i in 0u64..16u64 { k[i] = key[i] }
+            try { signet.aead.aes128_gcm_open_in_place(k, nonce, aad, mut buf, tag)? } catch {
+                _ => {
+                    signet.wipe(mut k)
+                    signet.wipe(mut buf)
+                    fail Error.ProtocolAlert { alert: .BadRecordMac }
+                },
+            }
+            signet.wipe(mut k)
+        },
+        .Aes256GcmSha384 => {
+            if key.len() != 32u64 { fail Error.CryptoFailure }
+            let k = [0u8; 32]
+            for i in 0u64..32u64 { k[i] = key[i] }
+            try { signet.aead.aes256_gcm_open_in_place(k, nonce, aad, mut buf, tag)? } catch {
+                _ => {
+                    signet.wipe(mut k)
+                    signet.wipe(mut buf)
+                    fail Error.ProtocolAlert { alert: .BadRecordMac }
+                },
+            }
+            signet.wipe(mut k)
+        },
+        .ChaCha20Poly1305Sha256 => {
+            if key.len() != 32u64 { fail Error.CryptoFailure }
+            let k = [0u8; 32]
+            for i in 0u64..32u64 { k[i] = key[i] }
+            try { signet.aead.chacha20_poly1305_open_in_place(k, nonce, aad, mut buf, tag)? } catch {
+                _ => {
+                    signet.wipe(mut k)
+                    signet.wipe(mut buf)
+                    fail Error.ProtocolAlert { alert: .BadRecordMac }
+                },
+            }
+            signet.wipe(mut k)
+        },
+    }
+}
+
+/// Directional TCP TLS 1.3 record encryptor/decryptor with sequence counter and RFC 8449 limit enforcement.
+pub struct RecordCipher {
+    pub suite: CipherSuite
+    key: Vec<u8>
+    iv: [u8; 12]
+    pub seq: u64
+    pub max_inner_plaintext: u64
+}
+
+pub fn RecordCipher.from_secret(ts: TrafficSecret, max_inner_plaintext: u64) -> RecordCipher fails { Error } {
+    let (key, iv) = ts.derive_tls_key_iv()?
+    let cap = if max_inner_plaintext == 0u64 || max_inner_plaintext > MAX_RECORD_PLAINTEXT + 1u64 {
+        MAX_RECORD_PLAINTEXT + 1u64
+    } else {
+        max_inner_plaintext
+    }
+    RecordCipher { suite: ts.suite, key: move key, iv, seq: 0u64, max_inner_plaintext: cap }
+}
+
+/// Encrypts `payload || inner_type || 0^pad_zeros` as a `TLSCiphertext` (`content_type = 23`) record into `out`.
+pub fn RecordCipher.seal_record(
+    mut rc: RecordCipher,
+    inner_type: u8,
+    payload: [u8],
+    pad_zeros: u64,
+    mut out: Vec<u8>,
+) -> () fails { Error } {
+    if rc.seq == std.u64.MAX { fail Error.CryptoFailure }
+    let inner_len = payload.len() + 1u64 + pad_zeros
+    if payload.len() > MAX_RECORD_PLAINTEXT
+        || inner_len > rc.max_inner_plaintext
+        || inner_len + AEAD_TAG_LEN > MAX_RECORD_CIPHERTEXT {
+        fail Error.ProtocolAlert { alert: .RecordOverflow }
+    }
+    let encrypted_len = inner_len + AEAD_TAG_LEN
+    let header = [
+        CONTENT_APPLICATION_DATA,
+        (LEGACY_TLS12_VERSION >> 8).to_u8(),
+        (LEGACY_TLS12_VERSION & 0xffu16).to_u8(),
+        ((encrypted_len >> 8) & 0xffu64).to_u8(),
+        (encrypted_len & 0xffu64).to_u8(),
+    ]
+    let start = out.len()
+    out.reserve(RECORD_HEADER_LEN + encrypted_len)
+    for i in 0u64..RECORD_HEADER_LEN { out.push(header[i]) }
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    out.push(inner_type)
+    for _ in 0u64..pad_zeros { out.push(0u8) }
+
+    let nonce = make_seq_nonce(rc.iv, rc.seq)
+    let body_start = start + RECORD_HEADER_LEN
+    let body_end = body_start + inner_len
+    let tag = suite_aead_seal_in_place(rc.suite, rc.key.view_of(), nonce, header, mut out[body_start..body_end])?
+    signet.wipe(mut nonce)
+    for i in 0u64..AEAD_TAG_LEN { out.push(tag[i]) }
+    rc.seq += 1u64
+}
+
+/// Decrypts a `TLSCiphertext` record, splitting `ciphertext` and 16-byte `tag` via `SealedRecordBody.view`.
+pub fn RecordCipher.open_record(
+    mut rc: RecordCipher,
+    header5: [u8; 5],
+    encrypted_record: [u8],
+) -> (u8, Vec<u8>) fails { Error } {
+    if rc.seq == std.u64.MAX { fail Error.CryptoFailure }
+    if header5[0] != CONTENT_APPLICATION_DATA {
+        fail Error.ProtocolAlert { alert: .UnexpectedMessage }
+    }
+    if encrypted_record.len() > MAX_RECORD_CIPHERTEXT {
+        fail Error.ProtocolAlert { alert: .RecordOverflow }
+    }
+    if encrypted_record.len() < AEAD_TAG_LEN + 1u64 {
+        fail Error.ProtocolAlert { alert: .BadRecordMac }
+    }
+    let body = try { SealedRecordBody.view(encrypted_record)? } catch {
+        _ => fail Error.ProtocolAlert { alert: .BadRecordMac },
+    }
+    let ct = body.ciphertext()
+    let inner_len = ct.len()
+    if inner_len > rc.max_inner_plaintext {
+        fail Error.ProtocolAlert { alert: .RecordOverflow }
+    }
+
+    let buf = ct.to_vec()
+    let tag = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut tag, body.tag())
+
+    let nonce = make_seq_nonce(rc.iv, rc.seq)
+    suite_aead_open_in_place(rc.suite, rc.key.view_of(), nonce, header5, mut buf[0..inner_len], tag)?
+    signet.wipe(mut nonce)
+    rc.seq += 1u64
+
+    // RFC 8446 Section 5.4: scan from end skipping zero padding to find non-zero ContentType.
+    let found_idx = std.u64.MAX
+    let idx = inner_len
+    loop {
+        if idx == 0u64 { break }
+        idx -= 1u64
+        if buf[idx] != 0u8 {
+            found_idx = idx
+            break
+        }
+    }
+    if found_idx == std.u64.MAX {
+        signet.wipe(mut buf[0..inner_len])
+        fail Error.ProtocolAlert { alert: .UnexpectedMessage }
+    }
+    let inner_type = buf[found_idx]
+    let out = buf[0..found_idx].to_vec()
+    signet.wipe(mut buf[0..inner_len])
+    (inner_type, out)
+}
+
+pub fn RecordCipher.wipe(mut rc: RecordCipher) {
+    let n = rc.key.len()
+    if n > 0u64 {
+        signet.wipe(mut rc.key[0..n])
+    }
+    signet.wipe(mut rc.iv)
+}

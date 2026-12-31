@@ -1,0 +1,242 @@
+namespace veil.inception
+
+pub struct InceptionConfig {
+    pub bind_addr: std.sys.SocketAddr
+    pub cert_chain: Vec<Vec<u8>>
+    pub signing_key: veil.pki.SigningKey
+    pub profile_name: str
+    pub enable_h3_udp: bool
+}
+
+pub fn InceptionConfig.ephemeral_localhost(
+    port: u16,
+    profile_name: str,
+) -> InceptionConfig needs { std.sys.Random, std.sys.Clock } fails { veil.Error } {
+    let seed = veil.random_seed32()?
+    let (der, key) = try {
+        veil.pki.localhost_self_signed_p256(seed, veil.wall_unix_sec())?
+    } catch {
+        e => fail veil.Error.from_pki(e),
+    }
+    InceptionConfig {
+        bind_addr: std.sys.SocketAddr.localhost(port),
+        cert_chain: [move der].to_vec(),
+        signing_key: move key,
+        profile_name: profile_name.clone(),
+        enable_h3_udp: true,
+    }
+}
+
+pub fn InceptionConfig.cert_pem(cfg: InceptionConfig) -> Vec<u8> fails { veil.Error } {
+    if cfg.cert_chain.len() == 0u64 {
+        fail veil.Error.io("missing profile-inception certificate")
+    }
+    try {
+        signet.encoding.pem_encode_alloc(b"CERTIFICATE", cfg.cert_chain[0].view_of())?
+    } catch {
+        _ => fail veil.Error.io("cannot encode profile-inception certificate"),
+    }
+}
+
+pub struct CaptureState {
+    name: str
+    served: bool = false
+    pub tls_obs: Option<veil.tls.ObservedClientHello> = .None
+    quic_obs: Option<veil.tls.ObservedClientHello> = .None
+    pub ja3_raw: Option<str> = .None
+    pub ja4: Option<str> = .None
+    pub quic_ja4: Option<str> = .None
+    pub quic_tp: Option<veil.quic.TransportParams> = .None
+    pub h2_obs: Option<veil.http.H2ObservedFingerprint> = .None
+    pub akamai_h2: Option<str> = .None
+    pub h3_obs: Option<veil.http.H3ObservedFingerprint> = .None
+    pub nav_headers: Option<veil.http.Headers> = .None
+    pub subresource_headers: Option<veil.http.Headers> = .None
+    pub fetch_headers: Option<veil.http.Headers> = .None
+}
+
+pub struct CapturedReport {
+    pub profile: veil.browser.Profile
+    pub tls_obs: Option<veil.tls.ObservedClientHello>
+    pub ja3_raw: Option<str>
+    pub ja4: Option<str>
+    pub quic_ja4: Option<str>
+    pub quic_tp: Option<veil.quic.TransportParams>
+    pub h2_obs: Option<veil.http.H2ObservedFingerprint>
+    pub akamai_h2: Option<str>
+    pub h3_obs: Option<veil.http.H3ObservedFingerprint>
+    pub nav_headers: Option<veil.http.Headers>
+    pub subresource_headers: Option<veil.http.Headers>
+    pub fetch_headers: Option<veil.http.Headers>
+}
+
+pub fn CaptureState.new(profile_name: str) -> CaptureState {
+    CaptureState {
+        name: profile_name.clone(),
+    }
+}
+
+pub fn CaptureState.is_complete(st: CaptureState) -> bool {
+    let tcp_or_quic = st.tls_obs is .Some(_) || st.quic_obs is .Some(_)
+    st.served || (tcp_or_quic && st.nav_headers is .Some(_) && st.fetch_headers is .Some(_))
+}
+
+pub fn CaptureState.build_report(st: CaptureState) -> CapturedReport {
+    let observed = if st.tls_obs is .Some(_) {
+        st.tls_obs
+    } else {
+        st.quic_obs
+    }
+    let profile = veil.browser.Profile.from_captured(
+        st.name,
+        st.nav_headers,
+        st.fetch_headers,
+        observed,
+        st.h2_obs,
+        st.h3_obs,
+        st.quic_tp,
+    )
+    CapturedReport {
+        profile: move profile,
+        tls_obs: st.tls_obs.clone(),
+        ja3_raw: st.ja3_raw.clone(),
+        ja4: st.ja4.clone(),
+        quic_ja4: st.quic_ja4.clone(),
+        quic_tp: st.quic_tp.clone(),
+        h2_obs: st.h2_obs.clone(),
+        akamai_h2: st.akamai_h2.clone(),
+        h3_obs: st.h3_obs.clone(),
+        nav_headers: st.nav_headers.clone(),
+        subresource_headers: st.subresource_headers.clone(),
+        fetch_headers: st.fetch_headers.clone(),
+    }
+}
+
+priv const PAGE_HTML: str = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'><title>Veil | Profile Inception</title><style>:root{color-scheme:dark}body{max-width:65rem;margin:6vh auto;padding:1.5rem;background:#0e1214;color:#ecf0e9;font:1rem/1.6 system-ui}h1{font-size:clamp(2rem,6vw,3.4rem);line-height:1.1}h2{font-size:1.15rem;color:#e63946}pre,textarea{background:#161c1f;color:inherit;padding:1rem;border:1px solid #2e383d;white-space:pre-wrap;overflow-wrap:anywhere}textarea{width:96%;height:16rem}</style><main><small>VEIL // PROFILE-INCEPTION</small><h1>Live Browser Fingerprint</h1><p id='status'>Capturing navigation, subresource, and fetch transitions…</p><h2>Wire Fingerprint</h2><pre id='wire'>Waiting…</pre><h2>Dynamic Header Transitions</h2><pre id='diff'>Waiting…</pre><h2>Exported Veil Profile JSON</h2><textarea id='profile' readonly></textarea></main><script src='/probe/subresource.js'></script></html>"
+
+priv const SUBRESOURCE_JS: str = "(async()=>{const el=id=>document.getElementById(id);try{const xhr=await fetch('/probe/xhr',{headers:{'Accept':'application/json, text/plain, */*'}});if(!xhr.ok)throw Error('XHR probe failed');const r=await fetch('/probe/profile.json');if(!r.ok)throw Error('Profile export failed');const txt=await r.text();const p=JSON.parse(txt);el('wire').textContent=['JA4: '+(p.captured?.ja4??'not observed'),'JA3: '+(p.captured?.ja3??'not observed'),'Akamai H2: '+(p.captured?.akamai_h2??'not observed'),'H3: '+(r.headers.get('x-veil-h3')??'not observed')].join('\\n');el('diff').textContent='Changed headers: '+(r.headers.get('x-veil-header-diff')??'none');el('profile').value=txt;el('status').textContent='Profile captured.';}catch(e){el('status').textContent=String(e);}})();"
+
+priv fn changed_header_names(st: CaptureState) -> str {
+    let .Some(nav) = st.nav_headers else {
+        return ""
+    }
+    let .Some(fetch) = st.fetch_headers else {
+        return ""
+    }
+    let names = ""
+    for h in nav.items {
+        if nav.get(h.name) != fetch.get(h.name) {
+            if !names.is_empty() {
+                names.push(", ")
+            }
+            names.push(h.name)
+        }
+    }
+    for h in fetch.items {
+        if !nav.contains(h.name) {
+            if !names.is_empty() {
+                names.push(", ")
+            }
+            names.push(h.name)
+        }
+    }
+    names
+}
+
+pub fn CaptureState.handle_http_exchange(
+    mut st: CaptureState,
+    req: veil.http.RequestHead,
+    h3_port: Option<u16>,
+) -> (veil.http.ResponseHead, Vec<u8>) fails { veil.Error } {
+    let headers = veil.http.Headers.new()
+    let status = 200u16
+    let body = try {
+        headers.append("cache-control", "no-store")?
+        if h3_port is .Some(port) {
+            headers.append("alt-svc", "h3=\":${port}\"; ma=86400")?
+        }
+        headers.append(
+            "accept-ch",
+            "Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model",
+        )?
+        let path = if req.method == .Get { req.path } else { "" }
+        if path == "/" || path.starts_with("/?") {
+            st.nav_headers = .Some(req.headers.clone())
+            headers.append("content-type", "text/html; charset=utf-8")?
+            headers.append("set-cookie", "veil_inception=1; Path=/; Secure; HttpOnly; SameSite=Lax")?
+            std.bytes.of_str(PAGE_HTML)
+        } else if path == "/probe/subresource.js" {
+            st.subresource_headers = .Some(req.headers.clone())
+            headers.append("content-type", "application/javascript; charset=utf-8")?
+            std.bytes.of_str(SUBRESOURCE_JS)
+        } else if path == "/probe/xhr" {
+            st.fetch_headers = .Some(req.headers.clone())
+            headers.append("content-type", "application/json")?
+            std.bytes.of_str("{\"ok\":true}")
+        } else if path == "/probe/profile.json" {
+            if st.fetch_headers is .None {
+                st.fetch_headers = .Some(req.headers.clone())
+            }
+            headers.append("content-type", "application/json")?
+            headers.append("x-veil-header-diff", changed_header_names(st))?
+            if st.h3_obs is .Some(_) {
+                headers.append("x-veil-h3", "observed")?
+            }
+            st.served = true
+            let json = st.build_report().profile.to_json()
+            std.bytes.of_str(json)
+        } else {
+            status = 404u16
+            headers.append("content-type", "text/plain; charset=utf-8")?
+            std.bytes.of_str("not found")
+        }
+    } catch {
+        e => fail veil.Error.from_http(e),
+    }
+    let resp = veil.http.ResponseHead {
+        status,
+        reason: if status == 200u16 { "OK" } else { "Not Found" },
+        headers: move headers,
+    }
+    (resp, body)
+}
+
+struct CaptureSlot {
+    key: str
+    state: CaptureState
+}
+
+struct CaptureBook {
+    slots: Vec<CaptureSlot> = Vec.new()
+    latest: u64 = 0u64
+    revision: u64 = 0u64
+}
+
+fn CaptureBook.slot_for(mut book: CaptureBook, name: str, key: str) -> u64 {
+    for i in 0u64..book.slots.len() {
+        if book.slots[i].key == key {
+            book.latest = i
+            return i
+        }
+    }
+    let idx = book.slots.len()
+    book.slots.push(CaptureSlot {
+        key: key.clone(),
+        state: CaptureState.new(name),
+    })
+    book.latest = idx
+    idx
+}
+
+fn session_cookie_key(headers: veil.http.Headers, fallback: str) -> str {
+    let lines = headers.get_all("cookie")
+    for line in lines {
+        for part in line.split(";") {
+            let trimmed = part.trim()
+            if trimmed.starts_with("veil_sid=") && trimmed.len() > 9u64 {
+                return trimmed[9..trimmed.len()].clone()
+            }
+        }
+    }
+    fallback.clone()
+}

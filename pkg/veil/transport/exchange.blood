@@ -1,0 +1,40 @@
+namespace veil
+
+pub const MAX_H1_RESPONSE_HEADERS_BYTES: u64 = 65536u64
+
+pub struct ExchangeOutput {
+    pub head: veil.http.ResponseHead
+    pub body: Vec<u8>
+    pub version: HttpVersion
+    pub new_tickets: Vec<veil.tls.ResumptionTicket> = Vec.new()
+    pub resumed_tls: bool = false
+    pub ech_accepted: bool = false
+}
+
+fn encode_h1_wire_request(req_head: veil.http.RequestHead, req_body: [u8]) -> Vec<u8> fails { Error } {
+    let wire: Vec<u8> = Vec.new()
+    try {
+        veil.http.encode_h1_request(req_head, req_body, mut wire)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    wire
+}
+
+fn try_parse_h1_wire_response(
+    buf: [u8],
+    at_eof: bool,
+    method: veil.http.Method,
+    max_body_bytes: u64,
+) -> Option<veil.http.DecodedH1Response> fails { Error } {
+    let attempt = if at_eof {
+        try veil.http.decode_h1_response_at_eof(buf, method, MAX_H1_RESPONSE_HEADERS_BYTES, max_body_bytes)
+    } else {
+        try veil.http.decode_h1_response(buf, method, MAX_H1_RESPONSE_HEADERS_BYTES, max_body_bytes)
+    }
+    match attempt {
+        .Ok(decoded) => .Some(decoded.clone()),
+        .Err(veil.http.Error.NeedMore) => .None,
+        .Err(e) => fail Error.from_http(e),
+    }
+}

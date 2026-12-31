@@ -1,0 +1,276 @@
+namespace veil.tls
+
+@derive(octet.Layout)
+@octet.be
+priv service StatelessTicketPlainWire {
+    fn suite_id() -> u16
+    fn created_ms() -> u64
+    fn lifetime_sec() -> u32
+    @octet.length_of(psk, min: 32, limit: 64) fn psk_len() -> u8
+    fn psk() -> [u8]
+    @octet.length_of(alpn, limit: 255) fn alpn_len() -> u8
+    fn alpn() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service SealedTicketBlobWire {
+    fn nonce() -> [u8; 24]
+    @octet.rest(min: 16, limit: 512) fn ciphertext() -> [u8]
+    fn tag() -> [u8; 16]
+}
+
+pub struct ResumptionTicket {
+    pub ticket: Vec<u8>
+    pub psk: Vec<u8>
+    pub suite: CipherSuite
+    pub ticket_age_add: u32
+    pub created_ms: u64
+    pub lifetime_sec: u32
+    pub alpn: Option<str>
+}
+
+pub fn ResumptionTicket.wipe(mut t: ResumptionTicket) {
+    let n = t.psk.len()
+    if n > 0u64 {
+        signet.wipe(mut t.psk[0..n])
+    }
+}
+
+pub fn ResumptionTicket.is_valid_at(t: ResumptionTicket, now_ms: u64) -> bool {
+    if t.lifetime_sec == 0u32 {
+        return false
+    }
+    let max_life_sec = if t.lifetime_sec > 604800u32 {
+        604800u64
+    } else {
+        t.lifetime_sec.to_u64()
+    }
+    if now_ms < t.created_ms {
+        return false
+    }
+    (now_ms - t.created_ms) < max_life_sec * 1000u64
+}
+
+pub fn ResumptionTicket.obfuscated_age_at(t: ResumptionTicket, now_ms: u64) -> u32 {
+    let age_ms = if now_ms >= t.created_ms {
+        now_ms - t.created_ms
+    } else {
+        0u64
+    }
+    let low32 = (age_ms & 0xffffffffu64).to_u32()
+    low32.wrapping_add(t.ticket_age_add)
+}
+
+pub struct SessionCacheEntry {
+    pub server_name: str
+    pub ticket: ResumptionTicket
+}
+
+/// Client-side TLS 1.3 PSK session ticket cache keyed by `server_name`.
+pub struct SessionCache {
+    entries: Vec<SessionCacheEntry>
+}
+
+pub fn SessionCache.new() -> SessionCache {
+    SessionCache { entries: Vec.new() }
+}
+
+pub fn SessionCache.len(c: SessionCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn SessionCache.put(mut c: SessionCache, server_name: str, ticket: ResumptionTicket) {
+    let keep: Vec<SessionCacheEntry> = Vec.with_capacity(c.entries.len() + 1u64)
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].server_name != server_name {
+            keep.push(c.entries[i].clone())
+        } else {
+            let old = c.entries[i].ticket.clone()
+            old.wipe()
+        }
+    }
+    keep.push(SessionCacheEntry {
+        server_name: server_name.clone(),
+        ticket: ticket.clone(),
+    })
+    c.entries = move keep
+}
+
+/// Takes and removes a valid fresh ticket for `server_name` (single-use per RFC 8446 Appendix C.4).
+pub fn SessionCache.take(mut c: SessionCache, server_name: str, now_ms: u64) -> Option<ResumptionTicket> {
+    let found: Option<ResumptionTicket> = .None
+    let keep: Vec<SessionCacheEntry> = Vec.with_capacity(c.entries.len())
+    for i in 0u64..c.entries.len() {
+        let entry = c.entries[i].clone()
+        if !entry.ticket.is_valid_at(now_ms) {
+            let expired = entry.ticket
+            expired.wipe()
+            continue
+        }
+        if found is .None && entry.server_name == server_name {
+            found = .Some(entry.ticket)
+        } else {
+            keep.push(move entry)
+        }
+    }
+    c.entries = move keep
+    found
+}
+
+pub fn SessionCache.get(mut c: SessionCache, server_name: str, now_ms: u64) -> Option<ResumptionTicket> {
+    let found: Option<ResumptionTicket> = .None
+    let keep: Vec<SessionCacheEntry> = Vec.with_capacity(c.entries.len())
+    for i in 0u64..c.entries.len() {
+        let entry = c.entries[i].clone()
+        if !entry.ticket.is_valid_at(now_ms) {
+            let expired = entry.ticket
+            expired.wipe()
+            continue
+        }
+        if found is .None && entry.server_name == server_name {
+            found = .Some(entry.ticket.clone())
+        }
+        keep.push(move entry)
+    }
+    c.entries = move keep
+    found
+}
+
+pub fn SessionCache.wipe(mut c: SessionCache) {
+    for i in 0u64..c.entries.len() {
+        let t = c.entries[i].ticket.clone()
+        t.wipe()
+    }
+    c.entries = Vec.new()
+}
+
+priv const STEK_AAD: [u8; 13] = b"veil-tls13-tk"
+
+/// Seals a stateless server session ticket (`nonce24 || ciphertext || tag16`) under `stek` using XChaCha20-Poly1305.
+pub fn seal_stateless_ticket(
+    stek: [u8; 32],
+    nonce24: [u8; 24],
+    suite: CipherSuite,
+    psk: [u8],
+    created_ms: u64,
+    lifetime_sec: u32,
+    alpn: Option<str>,
+) -> Vec<u8> fails { Error } {
+    if psk.len() != suite.hash_len() || psk.len() > 64u64 {
+        fail Error.CryptoFailure
+    }
+    let alpn_bytes: Vec<u8> = match alpn {
+        .Some(proto) => std.bytes.of_str(proto),
+        .None => Vec.new(),
+    }
+    if alpn_bytes.len() > 255u64 {
+        fail Error.CryptoFailure
+    }
+    let plain: Vec<u8> = Vec.new()
+    let _ = try {
+        StatelessTicketPlainWire.append(
+            mut plain,
+            suite_id: suite.id(),
+            created_ms: created_ms,
+            lifetime_sec: lifetime_sec,
+            psk: psk,
+            alpn: alpn_bytes.view_of(),
+        )?
+    } catch {
+        _ => fail Error.CryptoFailure,
+    }
+    let plen = plain.len()
+    let tag = try {
+        signet.aead.xchacha20_poly1305_seal_in_place(stek, nonce24, STEK_AAD, mut plain[0..plen])?
+    } catch {
+        _ => {
+            signet.wipe(mut plain[0..plen])
+            fail Error.CryptoFailure
+        },
+    }
+    let blob: Vec<u8> = Vec.new()
+    let tag_bytes = tag.to_bytes()
+    let append_res = try SealedTicketBlobWire.append(
+        mut blob,
+        nonce: nonce24,
+        ciphertext: plain.view_of(),
+        tag: tag_bytes,
+    )
+    signet.wipe(mut plain[0..plen])
+    if append_res is .Err(_) {
+        fail Error.CryptoFailure
+    }
+    blob
+}
+
+/// Opens and validates expiration of a stateless server session ticket under `stek`.
+pub fn open_stateless_ticket(
+    stek: [u8; 32],
+    blob: [u8],
+    now_ms: u64,
+) -> (CipherSuite, Vec<u8>, Option<str>) fails { Error } {
+    let outer = try { SealedTicketBlobWire.view(blob)? } catch {
+        _ => fail Error.ProtocolAlert { alert: .IllegalParameter },
+    }
+    let nonce = [0u8; 24]
+    let _ = std.slice.copy_bytes(mut nonce, outer.nonce())
+    let tag = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut tag, outer.tag())
+    let buf = outer.ciphertext().to_vec()
+    let ct_len = buf.len()
+
+    try {
+        signet.aead.xchacha20_poly1305_open_in_place(stek, nonce, STEK_AAD, mut buf[0..ct_len], tag)?
+    } catch {
+        _ => {
+            signet.wipe(mut buf[0..ct_len])
+            fail Error.ProtocolAlert { alert: .DecryptError }
+        },
+    }
+
+    let parsed = try { StatelessTicketPlainWire.view(buf.view_of())? } catch {
+        _ => {
+            signet.wipe(mut buf[0..ct_len])
+            fail Error.ProtocolAlert { alert: .DecodeError }
+        },
+    }
+    let .Some(suite) = CipherSuite.from_id(parsed.suite_id()) else {
+        signet.wipe(mut buf[0..ct_len])
+        fail Error.ProtocolAlert { alert: .IllegalParameter }
+    }
+    if parsed.psk().len() != suite.hash_len() {
+        signet.wipe(mut buf[0..ct_len])
+        fail Error.ProtocolAlert { alert: .DecodeError }
+    }
+    let lifetime_sec = parsed.lifetime_sec()
+    let created_ms = parsed.created_ms()
+    let max_life_sec = if lifetime_sec > 604800u32 {
+        604800u64
+    } else {
+        lifetime_sec.to_u64()
+    }
+    if lifetime_sec == 0u32 || now_ms < created_ms || (now_ms - created_ms) >= max_life_sec * 1000u64 {
+        signet.wipe(mut buf[0..ct_len])
+        fail Error.ProtocolAlert { alert: .IllegalParameter }
+    }
+    let psk = parsed.psk().to_vec()
+    let alpn_raw = parsed.alpn()
+    let alpn_opt: Option<str> = if alpn_raw.len() == 0u64 {
+        .None
+    } else {
+        let s = try {
+            std.bytes.to_str(alpn_raw)?.clone()
+        } catch {
+            std.Malformed { at: _ } => {
+                signet.wipe(mut buf[0..ct_len])
+                let pn = psk.len()
+                signet.wipe(mut psk[0..pn])
+                fail Error.ProtocolAlert { alert: .DecodeError }
+            },
+        }
+        .Some(s)
+    }
+    signet.wipe(mut buf[0..ct_len])
+    (suite, psk, alpn_opt)
+}

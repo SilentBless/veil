@@ -1,0 +1,130 @@
+namespace veil.http
+
+pub const H3_QPACK_MAX_TABLE_CAPACITY: u64 = 1u64
+pub const H3_MAX_FIELD_SECTION_SIZE: u64 = 6u64
+pub const H3_QPACK_BLOCKED_STREAMS: u64 = 7u64
+pub const H3_ENABLE_CONNECT_PROTOCOL: u64 = 8u64
+pub const H3_DATAGRAM: u64 = 51u64
+pub const H3_ENABLE_WEBTRANSPORT: u64 = 0x2b603742u64
+
+priv const H3_GREASE_STRIDE: u64 = 31u64
+priv const H3_GREASE_OFFSET: u64 = 33u64
+
+@derive(Copy, Eq)
+pub struct H3Setting {
+    pub id: u64
+    pub value: u64
+}
+
+/// RFC 9114 Section 7.2.8 GREASE identifier (`31 * N + 33`).
+pub fn h3_grease_id(slot: u64) -> u64 {
+    H3_GREASE_STRIDE * slot + H3_GREASE_OFFSET
+}
+
+priv fn is_h3_grease(id: u64) -> bool {
+    id >= H3_GREASE_OFFSET && (id - H3_GREASE_OFFSET) % H3_GREASE_STRIDE == 0u64
+}
+
+pub struct H3FingerprintSpec {
+    pub settings: Vec<H3Setting>
+    pub pseudo_order: [PseudoHeader; 4]
+    pub grease_setting: Option<(u64, u64)>
+    pub grease_frame_id: Option<u64>
+    pub use_huffman: bool
+    pub grease_uni_stream_type: Option<u64> = .None
+}
+
+priv fn h3_profile(order: [PseudoHeader; 4]) -> H3FingerprintSpec {
+    let settings: Vec<H3Setting> = Vec.new()
+    settings.push(H3Setting { id: H3_QPACK_MAX_TABLE_CAPACITY, value: 65536u64 })
+    settings.push(H3Setting { id: H3_MAX_FIELD_SECTION_SIZE, value: 262144u64 })
+    settings.push(H3Setting { id: H3_QPACK_BLOCKED_STREAMS, value: 100u64 })
+    H3FingerprintSpec {
+        settings: move settings,
+        pseudo_order: order,
+        grease_setting: .None,
+        grease_frame_id: .None,
+        use_huffman: true,
+        grease_uni_stream_type: .None
+    }
+}
+
+priv fn h3_apply_grease_seed(mut s: H3FingerprintSpec, seed: [u8; 32]) {
+    let slot_setting = (seed[0].to_u64() << 8) | seed[1].to_u64()
+    let slot_frame = (seed[2].to_u64() << 8) | seed[3].to_u64()
+    if slot_frame == slot_setting {
+        slot_frame = (slot_frame + 1u64) & 65535u64
+    }
+    let slot_uni = (seed[4].to_u64() << 8) | seed[5].to_u64()
+    while slot_uni == slot_setting || slot_uni == slot_frame {
+        slot_uni = (slot_uni + 1u64) & 65535u64
+    }
+    let setting_val = (seed[6].to_u64() << 24)
+        | (seed[7].to_u64() << 16)
+        | (seed[8].to_u64() << 8)
+        | seed[9].to_u64()
+    s.grease_setting = .Some((h3_grease_id(slot_setting), setting_val))
+    s.grease_frame_id = .Some(h3_grease_id(slot_frame))
+    s.grease_uni_stream_type = .Some(h3_grease_id(slot_uni))
+}
+
+/// Chrome HTTP/3 preset (`SETTINGS`: QPACK table 65536, field section 262144, blocked 100, H3_DATAGRAM=1, + GREASE).
+/// Verified against live Google Chrome NetLog (`type=596`).
+pub fn H3FingerprintSpec.chrome() -> H3FingerprintSpec {
+    let s = h3_profile([.Method, .Authority, .Scheme, .Path])
+    s.settings.push(H3Setting { id: H3_DATAGRAM, value: 1u64 })
+    s.grease_setting = .Some((h3_grease_id(1u64), 1u64))
+    s.grease_frame_id = .Some(h3_grease_id(0u64))
+    s.grease_uni_stream_type = .Some(h3_grease_id(2u64))
+    s
+}
+
+pub fn H3FingerprintSpec.chrome_seeded(seed: [u8; 32]) -> H3FingerprintSpec {
+    let s = H3FingerprintSpec.chrome()
+    h3_apply_grease_seed(mut s, seed)
+    s
+}
+
+pub fn H3FingerprintSpec.safari() -> H3FingerprintSpec {
+    let s = h3_profile([.Method, .Scheme, .Authority, .Path])
+    s.settings.push(H3Setting { id: H3_ENABLE_CONNECT_PROTOCOL, value: 1u64 })
+    s.settings.push(H3Setting { id: H3_DATAGRAM, value: 1u64 })
+    s
+}
+
+pub fn H3FingerprintSpec.firefox() -> H3FingerprintSpec {
+    let settings: Vec<H3Setting> = Vec.new()
+    settings.push(H3Setting { id: H3_QPACK_MAX_TABLE_CAPACITY, value: 65536u64 })
+    settings.push(H3Setting { id: H3_QPACK_BLOCKED_STREAMS, value: 20u64 })
+    settings.push(H3Setting { id: H3_ENABLE_WEBTRANSPORT, value: 0u64 })
+    H3FingerprintSpec {
+        settings: move settings,
+        pseudo_order: [.Method, .Path, .Authority, .Scheme],
+        grease_setting: .None,
+        grease_frame_id: .None,
+        use_huffman: true,
+        grease_uni_stream_type: .None,
+    }
+}
+
+pub struct H3ObservedFingerprint {
+    pub settings: Vec<H3Setting>
+    pub pseudo_order: Vec<PseudoHeader>
+    pub saw_qpack_encoder_stream: bool
+    pub saw_qpack_decoder_stream: bool
+    pub saw_grease_uni_stream: bool = false
+    pub grease_frame_ids: Vec<u64> = Vec.new()
+}
+
+pub fn H3ObservedFingerprint.to_spec(f: H3ObservedFingerprint) -> H3FingerprintSpec {
+    let order: [PseudoHeader; 4] = [.Method, .Authority, .Scheme, .Path]
+    if f.pseudo_order.len() == 4u64 { for i in 0u64..4u64 { order[i] = f.pseudo_order[i] } }
+    H3FingerprintSpec {
+        settings: f.settings.clone(),
+        pseudo_order: order,
+        grease_setting: .None,
+        grease_frame_id: .None,
+        use_huffman: true,
+        grease_uni_stream_type: .None
+    }
+}

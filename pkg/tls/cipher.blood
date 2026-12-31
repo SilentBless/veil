@@ -1,0 +1,162 @@
+namespace veil.tls
+
+@derive(Copy, Eq)
+pub enum EncryptionLevel {
+    Initial
+    Handshake
+    Application
+}
+
+@derive(Copy, Eq)
+pub enum CipherSuite {
+    Aes128GcmSha256
+    Aes256GcmSha384
+    ChaCha20Poly1305Sha256
+}
+
+pub fn CipherSuite.id(cs: CipherSuite) -> u16 {
+    match cs {
+        .Aes128GcmSha256 => 0x1301u16,
+        .Aes256GcmSha384 => 0x1302u16,
+        .ChaCha20Poly1305Sha256 => 0x1303u16,
+    }
+}
+
+pub fn CipherSuite.from_id(id: u16) -> Option<CipherSuite> {
+    if id == 0x1301u16 { return .Some(.Aes128GcmSha256) }
+    if id == 0x1302u16 { return .Some(.Aes256GcmSha384) }
+    if id == 0x1303u16 { return .Some(.ChaCha20Poly1305Sha256) }
+    .None
+}
+
+pub fn CipherSuite.key_len(cs: CipherSuite) -> u64 {
+    match cs {
+        .Aes128GcmSha256 => 16u64,
+        .Aes256GcmSha384 => 32u64,
+        .ChaCha20Poly1305Sha256 => 32u64,
+    }
+}
+
+pub fn CipherSuite.iv_len(_cs: CipherSuite) -> u64 {
+    12u64
+}
+
+pub fn CipherSuite.hash_len(cs: CipherSuite) -> u64 {
+    match cs {
+        .Aes128GcmSha256 => 32u64,
+        .Aes256GcmSha384 => 48u64,
+        .ChaCha20Poly1305Sha256 => 32u64,
+    }
+}
+
+pub fn CipherSuite.hash_alg(cs: CipherSuite) -> signet.hash.Algorithm {
+    match cs {
+        .Aes128GcmSha256 => .Sha256,
+        .Aes256GcmSha384 => .Sha384,
+        .ChaCha20Poly1305Sha256 => .Sha256,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NamedGroup {
+    Secp256r1
+    Secp384r1
+    X25519
+    X25519MlKem768
+}
+
+pub fn NamedGroup.id(g: NamedGroup) -> u16 {
+    match g {
+        .Secp256r1 => 0x0017u16,
+        .Secp384r1 => 0x0018u16,
+        .X25519 => 0x001du16,
+        .X25519MlKem768 => 0x11ecu16,
+    }
+}
+
+pub fn NamedGroup.from_id(id: u16) -> Option<NamedGroup> {
+    if id == 0x0017u16 { return .Some(.Secp256r1) }
+    if id == 0x0018u16 { return .Some(.Secp384r1) }
+    if id == 0x001du16 { return .Some(.X25519) }
+    if id == 0x11ecu16 { return .Some(.X25519MlKem768) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum SignatureScheme {
+    EcdsaSecp256r1Sha256
+    EcdsaSecp384r1Sha384
+    RsaPssRsaeSha256
+    RsaPssRsaeSha384
+    RsaPssRsaeSha512
+    Ed25519
+    RsaPssPssSha256
+    RsaPssPssSha384
+    RsaPssPssSha512
+    RsaPkcs1Sha256
+    RsaPkcs1Sha384
+    RsaPkcs1Sha512
+    RsaPkcs1Sha1
+    EcdsaSha1
+}
+
+pub fn SignatureScheme.id(s: SignatureScheme) -> u16 {
+    match s {
+        .EcdsaSecp256r1Sha256 => 0x0403u16,
+        .EcdsaSecp384r1Sha384 => 0x0503u16,
+        .RsaPssRsaeSha256 => 0x0804u16,
+        .RsaPssRsaeSha384 => 0x0805u16,
+        .RsaPssRsaeSha512 => 0x0806u16,
+        .Ed25519 => 0x0807u16,
+        .RsaPssPssSha256 => 0x0809u16,
+        .RsaPssPssSha384 => 0x080au16,
+        .RsaPssPssSha512 => 0x080bu16,
+        .RsaPkcs1Sha256 => 0x0401u16,
+        .RsaPkcs1Sha384 => 0x0501u16,
+        .RsaPkcs1Sha512 => 0x0601u16,
+        .RsaPkcs1Sha1 => 0x0201u16,
+        .EcdsaSha1 => 0x0203u16,
+    }
+}
+
+pub fn SignatureScheme.from_id(id: u16) -> Option<SignatureScheme> {
+    if id == 0x0403u16 { return .Some(.EcdsaSecp256r1Sha256) }
+    if id == 0x0503u16 { return .Some(.EcdsaSecp384r1Sha384) }
+    if id == 0x0804u16 { return .Some(.RsaPssRsaeSha256) }
+    if id == 0x0805u16 { return .Some(.RsaPssRsaeSha384) }
+    if id == 0x0806u16 { return .Some(.RsaPssRsaeSha512) }
+    if id == 0x0807u16 { return .Some(.Ed25519) }
+    if id == 0x0809u16 { return .Some(.RsaPssPssSha256) }
+    if id == 0x080au16 { return .Some(.RsaPssPssSha384) }
+    if id == 0x080bu16 { return .Some(.RsaPssPssSha512) }
+    if id == 0x0401u16 { return .Some(.RsaPkcs1Sha256) }
+    if id == 0x0501u16 { return .Some(.RsaPkcs1Sha384) }
+    if id == 0x0601u16 { return .Some(.RsaPkcs1Sha512) }
+    if id == 0x0201u16 { return .Some(.RsaPkcs1Sha1) }
+    if id == 0x0203u16 { return .Some(.EcdsaSha1) }
+    .None
+}
+
+/// RFC 8446 Section 4.2.3: PKCS#1 v1.5 and SHA-1 may appear in ClientHello for legacy compatibility
+/// (browser fingerprinting), but are strictly forbidden in TLS 1.3 `CertificateVerify`.
+pub fn SignatureScheme.is_tls13_signing_allowed(s: SignatureScheme) -> bool {
+    match s {
+        .EcdsaSecp256r1Sha256 => true,
+        .EcdsaSecp384r1Sha384 => true,
+        .RsaPssRsaeSha256 => true,
+        .RsaPssRsaeSha384 => true,
+        .RsaPssRsaeSha512 => true,
+        .Ed25519 => true,
+        .RsaPssPssSha256 => true,
+        .RsaPssPssSha384 => true,
+        .RsaPssPssSha512 => true,
+        _ => false,
+    }
+}
+
+/// RFC 8701 GREASE code check (`(x & 0x0f0f) == 0x0a0a` and high byte == low byte).
+pub fn is_grease_u16(val: u16) -> bool {
+    let hi = (val >> 8) & 0xffu16
+    let lo = val & 0xffu16
+    hi == lo && (val & 0x0f0fu16) == 0x0a0au16
+}

@@ -1,0 +1,115 @@
+namespace veil.quic
+
+pub const PACKET_SPACE_COUNT: u64 = 3u64
+priv const MAX_ACK_RANGES_RETAINED: u64 = 32u64
+
+@derive(Copy, Eq)
+pub enum PacketNumberSpace {
+    InitialSpace
+    HandshakeSpace
+    AppSpace
+}
+
+fn space_index(space: PacketNumberSpace) -> u64 {
+    match space {
+        .InitialSpace => 0u64,
+        .HandshakeSpace => 1u64,
+        .AppSpace => 2u64,
+    }
+}
+
+fn space_name(i: u64) -> PacketNumberSpace {
+    if i == 0u64 {
+        .InitialSpace
+    } else if i == 1u64 {
+        .HandshakeSpace
+    } else {
+        .AppSpace
+    }
+}
+
+priv struct ReceivedNumbers {
+    ranges: Vec<AckRange>
+    floor: u64
+    pending: u64
+}
+
+pub struct AckTracker {
+    spaces: Vec<ReceivedNumbers>
+}
+
+pub fn AckTracker.new() -> AckTracker {
+    let spaces: Vec<ReceivedNumbers> = Vec.new()
+    for _ in 0u64..PACKET_SPACE_COUNT {
+        spaces.push(ReceivedNumbers {
+            ranges: Vec.new(),
+            floor: 0u64,
+            pending: 0u64,
+        })
+    }
+    AckTracker { spaces: move spaces }
+}
+
+// False means duplicate or older than the retained receive window. Never deliver it again.
+pub fn AckTracker.record(mut a: AckTracker, space: PacketNumberSpace, pn: u64, ack_eliciting: bool) -> bool fails { Error } {
+    let i = space_index(space)
+    if pn < a.spaces[i].floor || pn > VARINT_MAX {
+        return false
+    }
+    let pos = 0u64
+    loop {
+        if pos == a.spaces[i].ranges.len() {
+            break
+        }
+        let r = a.spaces[i].ranges[pos]
+        if pn > r.largest {
+            break
+        }
+        if pn >= r.smallest {
+            return false
+        }
+        pos += 1u64
+    }
+    let left = pos != 0u64 && a.spaces[i].ranges[pos - 1u64].smallest == pn + 1u64
+    let right = pos < a.spaces[i].ranges.len() && a.spaces[i].ranges[pos].largest + 1u64 == pn
+    if left && right {
+        let r = try {
+            a.spaces[i].ranges.remove(pos)?
+        } catch {
+            _ => fail Error.InvalidState,
+        }
+        a.spaces[i].ranges[pos - 1u64].smallest = r.smallest
+    } else if left {
+        a.spaces[i].ranges[pos - 1u64].smallest = pn
+    } else if right {
+        a.spaces[i].ranges[pos].largest = pn
+    } else {
+        try {
+            a.spaces[i].ranges.insert(pos, AckRange { smallest: pn, largest: pn })?
+        } catch {
+            _ => fail Error.InvalidState,
+        }
+        if a.spaces[i].ranges.len() > MAX_ACK_RANGES_RETAINED {
+            let old = try {
+                a.spaces[i].ranges.pop()?
+            } catch {
+                _ => fail Error.InvalidState,
+            }
+            a.spaces[i].floor = old.largest + 1u64
+        }
+    }
+    if ack_eliciting {
+        a.spaces[i].pending += 1u64
+    }
+    true
+}
+
+pub fn AckTracker.ack_eliciting_since_last_ack(a: AckTracker, space: PacketNumberSpace) -> u64 {
+    a.spaces[space_index(space)].pending
+}
+
+pub fn AckTracker.build_ranges(mut a: AckTracker, space: PacketNumberSpace) -> Vec<AckRange> {
+    let i = space_index(space)
+    a.spaces[i].pending = 0u64
+    a.spaces[i].ranges.clone()
+}

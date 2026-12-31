@@ -1,0 +1,83 @@
+namespace veil.pki
+
+pub enum SubjectPublicKey {
+    Ed25519 { raw: [u8; 32] }
+    P256 { sec1: Vec<u8> }
+    P384 { sec1: Vec<u8> }
+    Rsa { n: Vec<u8>, e: Vec<u8> }
+}
+
+pub enum SanEntry {
+    Dns { name: str }
+    Ip4 { addr: [u8; 4] }
+    Ip6 { addr: [u8; 16] }
+}
+
+pub enum NameConstraintSubtree {
+    Dns { pattern: str }
+    Ip4Cidr { addr: [u8; 4], mask: [u8; 4] }
+    Ip6Cidr { addr: [u8; 16], mask: [u8; 16] }
+}
+
+@derive(Copy, Eq)
+pub struct BasicConstraints {
+    pub present: bool = false
+    pub is_ca: bool = false
+    pub path_len: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+pub struct KeyUsageFlags {
+    pub present: bool = false
+    pub digital_signature: bool = false
+    pub key_cert_sign: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ExtendedKeyUsages {
+    pub present: bool = false
+    pub server_auth: bool = false
+    pub client_auth: bool = false
+}
+
+pub struct NameConstraints {
+    pub permitted: Vec<NameConstraintSubtree> = Vec.new()
+    pub excluded: Vec<NameConstraintSubtree> = Vec.new()
+}
+
+pub fn NameConstraints.is_empty(nc: NameConstraints) -> bool {
+    nc.permitted.len() == 0u64 && nc.excluded.len() == 0u64
+}
+
+@derive(Copy, Eq)
+pub struct KeyRestriction {
+    pub rsa_pss_only: bool = false
+    pub rsa_pss_alg: Option<SigAlg> = .None
+}
+
+@derive(Copy, Eq)
+pub struct ValidityWindow {
+    pub not_before: i64
+    pub not_after: i64
+}
+
+pub struct Cert {
+    pub tbs_der: Vec<u8>
+    pub signature: Vec<u8>
+    pub sig_alg: SigAlg
+    pub spki: SubjectPublicKey
+    pub restriction: KeyRestriction = KeyRestriction {}
+    pub issuer_der: Vec<u8>
+    pub subject_der: Vec<u8>
+    pub validity: ValidityWindow
+    pub basic: BasicConstraints = BasicConstraints {}
+    pub usage: KeyUsageFlags = KeyUsageFlags {}
+    pub eku: ExtendedKeyUsages = ExtendedKeyUsages {}
+    pub sans: Vec<SanEntry> = Vec.new()
+    pub constraints: NameConstraints = NameConstraints {}
+    pub scts: Vec<SctEntry> = Vec.new()
+}
+
+pub fn Cert.has_sct(c: Cert) -> bool {
+    c.scts.len() != 0u64
+}

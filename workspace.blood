@@ -1,0 +1,20 @@
+Workspace {
+    members: [
+        "pkg/pki"
+        "pkg/tls"
+        "pkg/quic"
+        "pkg/http"
+        "pkg/browser"
+        "pkg/veil"
+        "apps/profile-inception"
+        "tests/pki"
+        "tests/tls"
+        "tests/quic"
+        "tests/http"
+        "tests/browser"
+        "tests/veil"
+        "tests/profile-inception"
+        "tests/attacks"
+    ]
+    toolchain: "0.0.28"
+}

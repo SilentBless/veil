@@ -1,0 +1,24 @@
+namespace veil.http
+
+@derive(Copy, Eq)
+pub enum Error {
+    NeedMore
+    MalformedRequestLine
+    MalformedStatusLine
+    MalformedHeader
+    HeaderInjection
+    SmugglingDetected
+    InvalidChunk
+    BodyTooLarge
+    HeaderListTooLarge
+    HpackDecodeFailed
+    QpackDecodeFailed
+    FrameSizeError
+    ProtocolError
+    RapidResetDetected
+    ContinuationFloodDetected
+    DecompressionFailed
+    DecompressionLimitExceeded
+    InvalidUrl
+    StreamClosed
+}

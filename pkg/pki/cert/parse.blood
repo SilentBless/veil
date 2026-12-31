@@ -1,0 +1,406 @@
+namespace veil.pki
+
+priv fn digits(b: [u8], at: u64) -> u8 fails { Error } {
+    let a = b[at]
+    let c = b[at + 1u64]
+    if a < 48u8 || a > 57u8 || c < 48u8 || c > 57u8 {
+        fail Error.MalformedDer
+    }
+    (a - 48u8) * 10u8 + (c - 48u8)
+}
+
+priv fn parse_x509_time(mut r: signet.encoding.DerReader) -> i64 fails { Error } {
+    let short = r.peek_tag() is .Some(0x17u8)
+    let tag = if short { 0x17u8 } else { 0x18u8 }
+    let b = tlv(mut r, tag)?
+    let p = if short { 2u64 } else { 4u64 }
+    if b.len() != p + 11u64 || b[p + 10u64] != 'Z' {
+        fail Error.MalformedDer
+    }
+    let y = digits(b, 0u64)?.to_i32()
+    let year = if short {
+        if y >= 50i32 { 1900i32 + y } else { 2000i32 + y }
+    } else {
+        y * 100i32 + digits(b, 2u64)?.to_i32()
+    }
+    let m = digits(b, p)?
+    let d = digits(b, p + 2u64)?
+    let h = digits(b, p + 4u64)?
+    let min = digits(b, p + 6u64)?
+    let s = digits(b, p + 8u64)?
+    if m == 0u8 || m > 12u8 || d == 0u8 || d > 31u8 || h > 23u8 || min > 59u8 || s > 59u8 {
+        fail Error.MalformedDer
+    }
+    let date = try { std.time.date(year, m, d)? } catch { _ => fail Error.MalformedDer }
+    std.time.days_from_civil(date) * 86400i64 + h.to_i64() * 3600i64 + min.to_i64() * 60i64 + s.to_i64()
+}
+
+priv fn copy_exact(b: [u8], mut dst: [u8]) fails { Error } {
+    if b.len() != dst.len() {
+        fail Error.MalformedDer
+    }
+    for i in 0u64..b.len() {
+        dst[i] = b[i]
+    }
+}
+
+priv fn check_point(sec1: [u8], width: u64) fails { Error } {
+    if sec1.len() == 1u64 + 2u64 * width && sec1[0] == 4u8 {
+        return
+    }
+    if sec1.len() == 1u64 + width && (sec1[0] == 2u8 || sec1[0] == 3u8) {
+        return
+    }
+    fail Error.MalformedDer
+}
+
+priv fn rsa_key(bytes: [u8]) -> SubjectPublicKey fails { Error } {
+    let p = try { signet.encoding.pkcs1_parse_rsa_public(bytes)? } catch { _ => fail Error.MalformedDer }
+    .Rsa { n: p.n.to_vec(), e: p.e.to_vec() }
+}
+
+priv fn public_key(der: [u8]) -> (SubjectPublicKey, KeyRestriction) fails { Error } {
+    let outer = signet.encoding.DerReader.new(der)
+    let seq = sequence(mut outer)?
+    let id = sequence(mut seq)?
+    if tlv(mut id, 6u8)?.eq(b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a") {
+        let restriction: Option<SigAlg> = if id.is_empty() { .None } else { .Some(parse_pss(mut id, true)?) }
+        let bits = try { seq.read_bit_string_bytes()? } catch { _ => fail Error.MalformedDer }
+        let key = rsa_key(bits)?
+        finish(seq)?
+        finish(outer)?
+        return (key, KeyRestriction { rsa_pss_only: true, rsa_pss_alg: restriction })
+    }
+    let k = try { signet.encoding.spki_parse(der)? } catch { _ => fail Error.MalformedDer }
+    let key: SubjectPublicKey = match k.alg {
+        .Ed25519 => {
+            let raw = [0u8; 32]
+            copy_exact(k.public_key, mut raw)?
+            .Ed25519(raw)
+        },
+        .EcP256 => {
+            check_point(k.public_key, 32u64)?
+            .P256(k.public_key.to_vec())
+        },
+        .EcP384 => {
+            check_point(k.public_key, 48u64)?
+            .P384(k.public_key.to_vec())
+        },
+        .RsaEncryption => rsa_key(k.public_key)?,
+        _ => fail Error.UnsupportedSignatureAlgorithm,
+    }
+    (key, KeyRestriction {})
+}
+
+priv fn dns_text(b: [u8]) -> str fails { Error } {
+    if b.len() == 0u64 {
+        fail Error.MalformedDer
+    }
+    for x in b {
+        if x <= 32u8 || x >= 127u8 {
+            fail Error.MalformedDer
+        }
+    }
+    try { std.bytes.to_str(b)? } catch { _ => fail Error.MalformedDer }
+}
+
+priv fn any(mut r: signet.encoding.DerReader) -> (u8, [u8]) from { r } fails { Error } {
+    try { r.read_any_tlv()? } catch { _ => fail Error.MalformedDer }
+}
+
+priv fn read_sans(mut r: signet.encoding.DerReader, mut c: Cert, critical: bool) fails { Error } {
+    if r.is_empty() {
+        fail Error.MalformedDer
+    }
+    while !r.is_empty() {
+        let (tag, b) = any(mut r)?
+        if tag == 0x82u8 {
+            c.sans.push(.Dns(dns_text(b)?))
+        } else if tag == 0x87u8 && b.len() == 4u64 {
+            let a = [0u8; 4]
+            copy_exact(b, mut a)?
+            c.sans.push(.Ip4(a))
+        } else if tag == 0x87u8 {
+            let a = [0u8; 16]
+            copy_exact(b, mut a)?
+            c.sans.push(.Ip6(a))
+        } else if critical {
+            fail Error.UnknownCriticalExtension
+        }
+    }
+}
+
+priv fn check_mask(bytes: [u8]) fails { Error } {
+    let ended = false
+    for b in bytes {
+        for bit in 0u8..8u8 {
+            if (b & (128u8 >> bit)) == 0u8 {
+                ended = true
+            } else if ended {
+                fail Error.MalformedDer
+            }
+        }
+    }
+}
+
+priv fn subtrees(body: [u8], mut out: Vec<NameConstraintSubtree>) fails { Error } {
+    let r = signet.encoding.DerReader.new(body)
+    if r.is_empty() {
+        fail Error.MalformedDer
+    }
+    while !r.is_empty() {
+        let s = sequence(mut r)?
+        let (tag, b) = any(mut s)?
+        if tag == 0x82u8 {
+            out.push(.Dns(dns_text(b)?))
+        } else if tag == 0x87u8 && b.len() == 8u64 {
+            let a = [0u8; 4]
+            let m = [0u8; 4]
+            copy_exact(b[0..4], mut a)?
+            copy_exact(b[4..8], mut m)?
+            check_mask(m)?
+            out.push(.Ip4Cidr { addr: a, mask: m })
+        } else if tag == 0x87u8 && b.len() == 32u64 {
+            let a = [0u8; 16]
+            let m = [0u8; 16]
+            copy_exact(b[0..16], mut a)?
+            copy_exact(b[16..32], mut m)?
+            check_mask(m)?
+            out.push(.Ip6Cidr { addr: a, mask: m })
+        } else {
+            fail Error.NameConstraintViolation
+        }
+        finish(s)?
+    }
+}
+
+priv fn der_true(mut r: signet.encoding.DerReader) -> bool fails { Error } {
+    if !(r.peek_tag() is .Some(1u8)) {
+        return false
+    }
+    if !tlv(mut r, 1u8)?.eq(b"\xff") {
+        fail Error.MalformedDer
+    }
+    true
+}
+
+priv fn bit_flags(b: [u8]) -> u8 fails { Error } {
+    if b.len() < 2u64 || b[0] > 7u8 || (b[b.len() - 1u64] & ((1u8 << b[0]) - 1u8)) != 0u8 {
+        fail Error.MalformedDer
+    }
+    b[1]
+}
+
+priv fn apply_extension(oid: [u8], value: [u8], critical: bool, mut c: Cert) fails { Error } {
+    let r = signet.encoding.DerReader.new(value)
+    if oid.eq(b"\x55\x1d\x13") {
+        let s = sequence(mut r)?
+        let is_ca = der_true(mut s)?
+        let path_len: Option<u32> = if !s.is_empty() {
+            if !is_ca {
+                fail Error.MalformedDer
+            }
+            .Some(uint(mut s)?)
+        } else {
+            .None
+        }
+        finish(s)?
+        c.basic = BasicConstraints { present: true, is_ca, path_len }
+    } else if oid.eq(b"\x55\x1d\x0f") {
+        let b = tlv(mut r, 3u8)?
+        if b.len() > 3u64 {
+            fail Error.MalformedDer
+        }
+        let k = bit_flags(b)?
+        c.usage = KeyUsageFlags {
+            present: true,
+            digital_signature: (k & 128u8) != 0u8,
+            key_cert_sign: (k & 4u8) != 0u8,
+        }
+    } else if oid.eq(b"\x55\x1d\x25") {
+        let s = sequence(mut r)?
+        if s.is_empty() {
+            fail Error.MalformedDer
+        }
+        let server_auth = false
+        let client_auth = false
+        while !s.is_empty() {
+            let id = tlv(mut s, 6u8)?
+            if id.eq(b"\x2b\x06\x01\x05\x05\x07\x03\x01") {
+                server_auth = true
+            }
+            if id.eq(b"\x2b\x06\x01\x05\x05\x07\x03\x02") {
+                client_auth = true
+            }
+        }
+        c.eku = ExtendedKeyUsages { present: true, server_auth, client_auth }
+    } else if oid.eq(b"\x55\x1d\x11") {
+        let s = sequence(mut r)?
+        read_sans(mut s, mut c, critical)?
+    } else if oid.eq(b"\x55\x1d\x1e") {
+        let s = sequence(mut r)?
+        if s.is_empty() {
+            fail Error.MalformedDer
+        }
+        if s.peek_tag() is .Some(0xa0u8) {
+            subtrees(tlv(mut s, 0xa0u8)?, mut c.constraints.permitted)?
+        }
+        if s.peek_tag() is .Some(0xa1u8) {
+            subtrees(tlv(mut s, 0xa1u8)?, mut c.constraints.excluded)?
+        }
+        finish(s)?
+    } else if oid.eq(b"\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x02") {
+        let list_bytes = tlv(mut r, 4u8)?
+        c.scts = try { parse_sct_list(list_bytes)? } catch { _ => fail Error.MalformedDer }
+    } else {
+        if critical {
+            fail Error.UnknownCriticalExtension
+        }
+        return
+    }
+    finish(r)?
+}
+
+priv fn parse_extensions(body: [u8], mut c: Cert) fails { Error } {
+    let r = signet.encoding.DerReader.new(body)
+    let s = sequence(mut r)?
+    if s.is_empty() {
+        fail Error.MalformedDer
+    }
+    let seen: Set<str> = Set.new()
+    while !s.is_empty() {
+        let e = sequence(mut s)?
+        let oid = tlv(mut e, 6u8)?.to_vec()
+        if !seen.insert(std.enc.hex_str(oid)) {
+            fail Error.MalformedDer
+        }
+        let critical = der_true(mut e)?
+        apply_extension(oid, tlv(mut e, 4u8)?, critical, mut c)?
+        finish(e)?
+    }
+    finish(r)?
+}
+
+priv fn name_der(body: [u8], issuer_name: bool) -> Vec<u8> fails { Error } {
+    let name = signet.encoding.DerReader.new(body)
+    if issuer_name && name.is_empty() {
+        fail Error.MalformedDer
+    }
+    while !name.is_empty() {
+        let set = tlv(mut name, 49u8)?
+        let r = signet.encoding.DerReader.new(set)
+        if r.is_empty() {
+            fail Error.MalformedDer
+        }
+        let prev = 0u64
+        while !r.is_empty() {
+            let start = set.len() - r.remaining()
+            let pair = sequence(mut r)?
+            let _ = tlv(mut pair, 6u8)?
+            let _ = any(mut pair)?
+            finish(pair)?
+            let end = set.len() - r.remaining()
+            if start != 0u64 && std.bytes.cmp(set[prev..start], set[start..end]) is .Greater {
+                fail Error.MalformedDer
+            }
+            prev = start
+        }
+    }
+    wrapped(48u8, body)
+}
+
+pub fn Cert.from_der(der: [u8]) -> Cert fails { Error } {
+    let doc = signet.encoding.DerReader.new(der)
+    let r = sequence(mut doc)?
+    let outer_len = r.remaining()
+    let body = tlv(mut r, 0x30u8)?
+    let body_len = body.len()
+    let tbs_end = der.len() - r.remaining()
+    let alg = tlv(mut r, 0x30u8)?.to_vec()
+    let sig_alg = signature_id(alg)?
+    let signature = try { r.read_bit_string_bytes()?.to_vec() } catch { _ => fail Error.MalformedDer }
+    finish(r)?
+    finish(doc)?
+
+    let t = signet.encoding.DerReader.new(der[tbs_end - body_len..tbs_end])
+    let version = 0u32
+    if t.peek_tag() is .Some(0xa0u8) {
+        let v = signet.encoding.DerReader.new(tlv(mut t, 0xa0u8)?)
+        version = uint(mut v)?
+        finish(v)?
+        if version > 2u32 {
+            fail Error.UnsupportedVersion
+        }
+    }
+    let serial = try { t.read_uint_bytes()? } catch { _ => fail Error.MalformedDer }
+    if serial.len() == 0u64 || serial.len() > 20u64 {
+        fail Error.MalformedDer
+    }
+    if !tlv(mut t, 0x30u8)?.eq(alg) {
+        fail Error.InvalidSignature
+    }
+    let issuer_der = name_der(tlv(mut t, 0x30u8)?, true)?
+    let times = sequence(mut t)?
+    let not_before = parse_x509_time(mut times)?
+    let not_after = parse_x509_time(mut times)?
+    finish(times)?
+    let subject_der = name_der(tlv(mut t, 0x30u8)?, false)?
+    let (spki, restriction) = public_key(wrapped(0x30u8, tlv(mut t, 0x30u8)?))?
+    let c = Cert {
+        tbs_der: der[der.len() - outer_len..tbs_end].to_vec(),
+        signature,
+        sig_alg,
+        spki,
+        restriction,
+        issuer_der,
+        subject_der,
+        validity: ValidityWindow { not_before, not_after },
+    }
+    for tag in [0x81u8, 0x82u8] {
+        if t.peek_tag() is .Some(v) && v == tag {
+            if version == 0u32 {
+                fail Error.UnsupportedVersion
+            }
+            let _ = bit_flags(tlv(mut t, tag)?)?
+        }
+    }
+    if !t.is_empty() {
+        if version != 2u32 {
+            fail Error.UnsupportedVersion
+        }
+        parse_extensions(tlv(mut t, 0xa3u8)?, mut c)?
+    }
+    finish(t)?
+    c
+}
+
+pub fn parse_pem_cert_chain(pem: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let start: Option<u64> = .None
+    let at = 0u64
+    while at < pem.len() {
+        let end = std.bytes.find_byte(pem, at, pem.len(), 10u8)
+        let line = std.bytes.trim_ascii_end(pem[at..end])
+        if line.eq(b"-----BEGIN CERTIFICATE-----") {
+            if start is .Some(_) {
+                fail Error.MalformedPem
+            }
+            start = .Some(at)
+        } else if line.eq(b"-----END CERTIFICATE-----") {
+            let .Some(s) = start else { fail Error.MalformedPem }
+            let cert = try { signet.encoding.pem_decode_alloc(pem[s..end], b"CERTIFICATE")? } catch { _ => fail Error.MalformedPem }
+            out.push(move cert)
+            start = .None
+        } else if start is .None && line.len() != 0u64 {
+            fail Error.MalformedPem
+        }
+        at = end
+        if at < pem.len() {
+            at += 1u64
+        }
+    }
+    if start is .Some(_) || out.len() == 0u64 {
+        fail Error.MalformedPem
+    }
+    out
+}

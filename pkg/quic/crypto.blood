@@ -1,0 +1,296 @@
+namespace veil.quic
+
+/// RFC 9000 Section 15 QUIC Version 1 (`0x00000001`).
+pub const QUIC_VERSION_1: u32 = 0x00000001u32
+
+/// RFC 9001 Section 5.2 QUIC v1 Initial Salt (`38762cf7f55934b34d179ae6a4c80cadccbb7f0a`).
+pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
+    0x38u8, 0x76u8, 0x2cu8, 0xf7u8, 0xf5u8, 0x59u8, 0x34u8, 0xb3u8, 0x4du8, 0x17u8,
+    0x9au8, 0xe6u8, 0xa4u8, 0xc8u8, 0x0cu8, 0xadu8, 0xccu8, 0xbbu8, 0x7fu8, 0x0au8,
+]
+
+/// RFC 9001 Section 5.8 QUIC v1 Retry Integrity Tag Key & Nonce.
+pub const QUIC_V1_RETRY_KEY: [u8; 16] = [
+    0xbeu8, 0x0cu8, 0x69u8, 0x0bu8, 0x9fu8, 0x66u8, 0x57u8, 0x5au8,
+    0x1du8, 0x76u8, 0x6bu8, 0x54u8, 0xe3u8, 0x68u8, 0xc8u8, 0x4eu8,
+]
+pub const QUIC_V1_RETRY_NONCE: [u8; 12] = [
+    0x46u8, 0x15u8, 0x99u8, 0xd3u8, 0x5du8, 0x63u8,
+    0x2bu8, 0xf2u8, 0x23u8, 0x98u8, 0x25u8, 0xbbu8,
+]
+
+/// Directional QUIC packet & header protection keys for one encryption level.
+pub struct PacketKeys {
+    pub suite: veil.tls.CipherSuite
+    pub key: Vec<u8>
+    pub iv: [u8; 12]
+    pub hp: Vec<u8>
+}
+
+pub fn PacketKeys.from_traffic_secret(ts: veil.tls.TrafficSecret) -> PacketKeys fails { Error } {
+    let (key, iv, hp) = try { ts.derive_quic_keys()? } catch {
+        e => fail Error.Tls { kind: e },
+    }
+    PacketKeys { suite: ts.suite, key: move key, iv, hp: move hp }
+}
+
+pub fn PacketKeys.wipe(mut pk: PacketKeys) {
+    let kn = pk.key.len()
+    if kn > 0u64 { signet.wipe(mut pk.key[0..kn]) }
+    signet.wipe(mut pk.iv)
+    let hn = pk.hp.len()
+    if hn > 0u64 { signet.wipe(mut pk.hp[0..hn]) }
+}
+
+/// RFC 9001 Section 5.2 Initial `(client_initial_keys, server_initial_keys)` derived from client's Destination Connection ID.
+pub fn derive_initial_packet_keys(client_dcid: [u8]) -> (PacketKeys, PacketKeys) fails { Error } {
+    let initial_secret = signet.kdf.hkdf_extract_sha256(QUIC_V1_INITIAL_SALT, client_dcid)
+    let c_sec = [0u8; 32]
+    let s_sec = [0u8; 32]
+    // "client in" / "server in"
+    let lbl_c = [0x63u8, 0x6cu8, 0x69u8, 0x65u8, 0x6eu8, 0x74u8, 0x20u8, 0x69u8, 0x6eu8]
+    let lbl_s = [0x73u8, 0x65u8, 0x72u8, 0x76u8, 0x65u8, 0x72u8, 0x20u8, 0x69u8, 0x6eu8]
+    try {
+        veil.tls.hkdf_expand_label(.Sha256, initial_secret, lbl_c, [], mut c_sec)?
+        veil.tls.hkdf_expand_label(.Sha256, initial_secret, lbl_s, [], mut s_sec)?
+    } catch {
+        e => {
+            signet.wipe(mut initial_secret)
+            signet.wipe(mut c_sec)
+            signet.wipe(mut s_sec)
+            fail Error.Tls { kind: e }
+        },
+    }
+    signet.wipe(mut initial_secret)
+
+    let c_vec: Vec<u8> = Vec.with_capacity(32u64)
+    let s_vec: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        c_vec.push(c_sec[i])
+        s_vec.push(s_sec[i])
+    }
+    signet.wipe(mut c_sec)
+    signet.wipe(mut s_sec)
+
+    let c_ts = veil.tls.TrafficSecret { suite: .Aes128GcmSha256, secret: move c_vec }
+    let s_ts = veil.tls.TrafficSecret { suite: .Aes128GcmSha256, secret: move s_vec }
+    let c_pk = PacketKeys.from_traffic_secret(c_ts)?
+    let s_pk = PacketKeys.from_traffic_secret(s_ts)?
+    c_ts.wipe()
+    s_ts.wipe()
+    (c_pk, s_pk)
+}
+
+/// RFC 9001 Section 5.4.3 / 5.4.4 5-byte Header Protection mask from 16-byte ciphertext `sample`.
+pub fn PacketKeys.header_protection_mask(pk: PacketKeys, sample: [u8; 16]) -> [u8; 5] fails { Error } {
+    match pk.suite {
+        .Aes128GcmSha256 => {
+            if pk.hp.len() != 16u64 { fail Error.PacketDecryptFailed }
+            let k = [0u8; 16]
+            for i in 0u64..16u64 { k[i] = pk.hp[i] }
+            let aes = signet.cipher.Aes128.new(k)
+            signet.wipe(mut k)
+            let blk = aes.encrypt_block(sample)
+            aes.wipe()
+            let mask = [blk[0], blk[1], blk[2], blk[3], blk[4]]
+            signet.wipe(mut blk)
+            mask
+        },
+        .Aes256GcmSha384 => {
+            if pk.hp.len() != 32u64 { fail Error.PacketDecryptFailed }
+            let k = [0u8; 32]
+            for i in 0u64..32u64 { k[i] = pk.hp[i] }
+            let aes = signet.cipher.Aes256.new(k)
+            signet.wipe(mut k)
+            let blk = aes.encrypt_block(sample)
+            aes.wipe()
+            let mask = [blk[0], blk[1], blk[2], blk[3], blk[4]]
+            signet.wipe(mut blk)
+            mask
+        },
+        .ChaCha20Poly1305Sha256 => {
+            if pk.hp.len() != 32u64 { fail Error.PacketDecryptFailed }
+            let k = [0u8; 32]
+            for i in 0u64..32u64 { k[i] = pk.hp[i] }
+            let counter = sample[0].to_u32()
+                | (sample[1].to_u32() << 8)
+                | (sample[2].to_u32() << 16)
+                | (sample[3].to_u32() << 24)
+            let nonce = [
+                sample[4], sample[5], sample[6], sample[7],
+                sample[8], sample[9], sample[10], sample[11],
+                sample[12], sample[13], sample[14], sample[15],
+            ]
+            let blk = signet.cipher.chacha20_block(k, counter, nonce)
+            signet.wipe(mut k)
+            signet.wipe(mut nonce)
+            let mask = [blk[0], blk[1], blk[2], blk[3], blk[4]]
+            signet.wipe(mut blk)
+            mask
+        },
+    }
+}
+
+/// RFC 9000 Appendix A.3 Packet Number reconstruction from truncated `truncated_pn` (`pn_nbits` in `{8, 16, 24, 32}`).
+pub fn decode_packet_number(largest_pn: Option<u64>, truncated_pn: u64, pn_nbits: u64) -> u64 {
+    let expected_pn = match largest_pn {
+        .Some(v) => v + 1u64,
+        .None => 0u64,
+    }
+    let pn_win = 1u64 << pn_nbits
+    let pn_hwin = pn_win >> 1
+    let pn_mask = pn_win - 1u64
+    let candidate_pn = (expected_pn & (std.u64.MAX ^ pn_mask)) | truncated_pn
+    if candidate_pn + pn_hwin <= expected_pn && candidate_pn < (1u64 << 62) - pn_win {
+        return candidate_pn + pn_win
+    }
+    if candidate_pn > expected_pn + pn_hwin && candidate_pn >= pn_win {
+        return candidate_pn - pn_win
+    }
+    candidate_pn
+}
+
+/// Selects encoded packet-number byte width (`1..4`) per RFC 9000 Appendix A.2.
+pub fn packet_number_wire_len(full_pn: u64, largest_acked: Option<u64>) -> u64 {
+    let num_unacked = match largest_acked {
+        .None => full_pn + 1u64,
+        .Some(ack) => if full_pn >= ack { full_pn - ack } else { 1u64 },
+    }
+    let range = num_unacked * 2u64
+    if range < 256u64 { return 1u64 }
+    if range < 65536u64 { return 2u64 }
+    if range < 16777216u64 { return 3u64 }
+    4u64
+}
+
+/// Seals a QUIC packet in place (`packet[0..pn_offset]` is unprotected header prefix with `pn_len` already encoded in byte 0 low 2 bits;
+/// writes `pn` at `pn_offset..pn_offset+pn_len`, AEAD-encrypts payload + 16-byte tag, and applies RFC 9001 Header Protection!).
+pub fn seal_quic_packet(
+    pk: PacketKeys,
+    pn: u64,
+    pn_len: u64,
+    unprotected_header_prefix: [u8],
+    payload: [u8],
+    mut out: Vec<u8>,
+) -> () fails { Error } {
+    if pn_len < 1u64 || pn_len > 4u64 || unprotected_header_prefix.len() == 0u64 {
+        fail Error.Transport { kind: .InternalError }
+    }
+    // RFC 9001 Section 5.4.2: ciphertext + tag must ensure at least 20 bytes starting at pn_offset (`pn_len + payload + 16 >= 20`).
+    let pad_needed = if pn_len + payload.len() < 4u64 {
+        4u64 - (pn_len + payload.len())
+    } else {
+        0u64
+    }
+    let plain_len = payload.len() + pad_needed
+    let pn_offset = unprotected_header_prefix.len()
+    let aad_len = pn_offset + pn_len
+    let pkt_start = out.len()
+    out.reserve(aad_len + plain_len + 16u64)
+
+    for i in 0u64..pn_offset { out.push(unprotected_header_prefix[i]) }
+    out[pkt_start] = (out[pkt_start] & 0xfcu8) | ((pn_len - 1u64) & 0x03u64).to_u8()
+    for i in 0u64..pn_len {
+        let shift = (pn_len - 1u64 - i) * 8u64
+        out.push(((pn >> shift) & 0xffu64).to_u8())
+    }
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    for _ in 0u64..pad_needed { out.push(0u8) } // PADDING frame = 0x00!
+
+    let nonce = veil.tls.make_seq_nonce(pk.iv, pn)
+    let aad: Vec<u8> = Vec.with_capacity(aad_len)
+    for i in 0u64..aad_len { aad.push(out[pkt_start + i]) }
+    let body_start = pkt_start + aad_len
+    let body_end = body_start + plain_len
+    let tag = try {
+        veil.tls.suite_aead_seal_in_place(pk.suite, pk.key.view_of(), nonce, aad.view_of(), mut out[body_start..body_end])?
+    } catch {
+        e => {
+            signet.wipe(mut nonce)
+            fail Error.Tls { kind: e }
+        },
+    }
+    signet.wipe(mut nonce)
+    for i in 0u64..16u64 { out.push(tag[i]) }
+
+    // Apply Header Protection using sample at `pn_offset + 4`
+    let sample_off = pkt_start + pn_offset + 4u64
+    let sample = [0u8; 16]
+    for i in 0u64..16u64 { sample[i] = out[sample_off + i] }
+    let mask = pk.header_protection_mask(sample)?
+    let first_mask = if (out[pkt_start] & 0x80u8) != 0u8 { mask[0] & 0x0fu8 } else { mask[0] & 0x1fu8 }
+    out[pkt_start] ^= first_mask
+    for i in 0u64..pn_len {
+        out[pkt_start + pn_offset + i] ^= mask[1u64 + i]
+    }
+}
+
+/// Removes Header Protection, reconstructs Packet Number, and AEAD-decrypts one QUIC packet (`pkt` encompasses exact packet bytes).
+/// Returns `(unprotected_first_byte, full_packet_number, decrypted_payload)`.
+pub fn open_quic_packet(
+    pk: PacketKeys,
+    pkt: [u8],
+    pn_offset: u64,
+    largest_pn: Option<u64>,
+) -> (u8, u64, Vec<u8>) fails { Error } {
+    if pkt.len() < pn_offset + 20u64 {
+        fail Error.PacketDecryptFailed
+    }
+    let sample = [0u8; 16]
+    for i in 0u64..16u64 { sample[i] = pkt[pn_offset + 4u64 + i] }
+    let mask = pk.header_protection_mask(sample)?
+
+    let first_mask = if (pkt[0] & 0x80u8) != 0u8 { mask[0] & 0x0fu8 } else { mask[0] & 0x1fu8 }
+    let first_unmasked = pkt[0] ^ first_mask
+    let pn_len = ((first_unmasked & 0x03u8) + 1u8).to_u64()
+    if pkt.len() < pn_offset + pn_len + 16u64 {
+        fail Error.PacketDecryptFailed
+    }
+
+    let trunc_pn = 0u64
+    let aad_len = pn_offset + pn_len
+    let aad: Vec<u8> = Vec.with_capacity(aad_len)
+    aad.push(first_unmasked)
+    for i in 1u64..pn_offset { aad.push(pkt[i]) }
+    for i in 0u64..pn_len {
+        let b = pkt[pn_offset + i] ^ mask[1u64 + i]
+        aad.push(b)
+        trunc_pn = (trunc_pn << 8) | b.to_u64()
+    }
+
+    let full_pn = decode_packet_number(largest_pn, trunc_pn, pn_len * 8u64)
+    let ct_len = pkt.len() - aad_len - 16u64
+    let plain: Vec<u8> = Vec.with_capacity(ct_len)
+    for i in 0u64..ct_len { plain.push(pkt[aad_len + i]) }
+    let tag = [0u8; 16]
+    for i in 0u64..16u64 { tag[i] = pkt[aad_len + ct_len + i] }
+
+    let nonce = veil.tls.make_seq_nonce(pk.iv, full_pn)
+    try {
+        veil.tls.suite_aead_open_in_place(pk.suite, pk.key.view_of(), nonce, aad.view_of(), mut plain[0..ct_len], tag)?
+    } catch {
+        _ => {
+            signet.wipe(mut nonce)
+            fail Error.PacketDecryptFailed
+        },
+    }
+    signet.wipe(mut nonce)
+    (first_unmasked, full_pn, plain)
+}
+
+/// Computes RFC 9001 Section 5.8 16-byte Retry Integrity Tag over `orig_dcid_len || orig_dcid || retry_packet_without_tag`.
+pub fn compute_retry_integrity_tag(orig_dcid: ConnectionId, retry_without_tag: [u8]) -> [u8; 16] fails { Error } {
+    let odcid = orig_dcid.as_slice()
+    let pseudo: Vec<u8> = Vec.with_capacity(1u64 + odcid.len() + retry_without_tag.len())
+    pseudo.push(odcid.len().to_u8())
+    for i in 0u64..odcid.len() { pseudo.push(odcid[i]) }
+    for i in 0u64..retry_without_tag.len() { pseudo.push(retry_without_tag[i]) }
+
+    let empty: Vec<u8> = Vec.new()
+    let tag = try {
+        signet.aead.aes128_gcm_seal(QUIC_V1_RETRY_KEY, QUIC_V1_RETRY_NONCE, pseudo.view_of(), [], mut empty[0..0])?
+    } catch {
+        _ => fail Error.PacketDecryptFailed,
+    }
+    tag.to_bytes()
+}

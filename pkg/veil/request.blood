@@ -1,0 +1,206 @@
+namespace veil
+
+pub struct Request {
+    pub method: veil.http.Method
+    pub url: str
+    pub headers: veil.http.Headers
+    pub body: Vec<u8>
+    pub version: HttpVersion
+    pub intent: veil.browser.Intent
+    pub activation: veil.browser.Activation
+    pub timeout_ns: Option<u64>
+    pub follow_redirects: Option<bool>
+}
+
+pub fn Request.new(method: veil.http.Method, url: str) -> Request {
+    Request {
+        method,
+        url: url.clone(),
+        headers: veil.http.Headers.new(),
+        body: Vec.new(),
+        version: .Auto,
+        intent: .SameOriginFetch,
+        activation: .Script,
+        timeout_ns: .None,
+        follow_redirects: .None,
+    }
+}
+
+pub fn Request.get(url: str) -> Request {
+    Request.new(.Get, url)
+}
+
+pub fn Request.head(url: str) -> Request {
+    Request.new(.Head, url)
+}
+
+pub fn Request.post(url: str) -> Request {
+    Request.new(.Post, url)
+}
+
+pub fn Request.put(url: str) -> Request {
+    Request.new(.Put, url)
+}
+
+pub fn Request.patch(url: str) -> Request {
+    Request.new(.Patch, url)
+}
+
+pub fn Request.delete(url: str) -> Request {
+    Request.new(.Delete, url)
+}
+
+pub fn Request.navigate(url: str) -> Request {
+    let r = Request.new(.Get, url)
+    r.intent = .Navigate
+    r.activation = .User
+    r
+}
+
+pub fn Request.header(move r: Request, name: str, value: str) -> Request fails { Error } {
+    try {
+        r.headers.set(name, value)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    r
+}
+
+pub fn Request.append_header(move r: Request, name: str, value: str) -> Request fails { Error } {
+    try {
+        r.headers.append(name, value)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    r
+}
+
+pub fn Request.bearer_auth(move r: Request, token: str) -> Request fails { Error } {
+    r.header("authorization", "Bearer ${token}")?
+}
+
+pub fn Request.basic_auth(move r: Request, username: str, password: str) -> Request fails { Error } {
+    let creds = std.bytes.of_str("${username}:${password}")
+    let b64 = std.enc.base64_str(creds.view_of(), .Standard)
+    r.header("authorization", "Basic ${b64}")?
+}
+
+pub fn url_encode_component(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+pub fn Request.query(move r: Request, key: str, value: str) -> Request {
+    let frag_pos = r.url.len()
+    let has_q = false
+    for i in 0u64..r.url.len() {
+        let ch = r.url.byte(i)
+        if ch == '#' {
+            frag_pos = i
+            break
+        }
+        if ch == '?' {
+            has_q = true
+        }
+    }
+    let encoded_pair = "${url_encode_component(key)}=${url_encode_component(value)}"
+    let sep = if !has_q {
+        "?"
+    } else if frag_pos > 0u64 && (r.url.byte(frag_pos - 1u64) == '?' || r.url.byte(frag_pos - 1u64) == '&') {
+        ""
+    } else {
+        "&"
+    }
+    if frag_pos == r.url.len() {
+        r.url = "${r.url}${sep}${encoded_pair}"
+    } else {
+        let prefix = r.url[0..frag_pos]
+        let suffix = r.url[frag_pos..r.url.len()]
+        r.url = "${prefix}${sep}${encoded_pair}${suffix}"
+    }
+    r
+}
+
+pub fn Request.bytes(move r: Request, payload: [u8]) -> Request {
+    r.body = payload.to_vec()
+    r
+}
+
+pub fn Request.text(move r: Request, text_body: str) -> Request fails { Error } {
+    r.body = std.bytes.of_str(text_body)
+    if !r.headers.contains("content-type") {
+        try {
+            r.headers.set("content-type", "text/plain; charset=utf-8")?
+        } catch {
+            e => fail Error.from_http(e),
+        }
+    }
+    r
+}
+
+pub fn Request.json_text(move r: Request, json_body: str) -> Request fails { Error } {
+    r.body = std.bytes.of_str(json_body)
+    try {
+        r.headers.set("content-type", "application/json")?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    r
+}
+
+pub fn Request.json<T: std.Json>(move r: Request, value: T) -> Request fails { Error } {
+    let encoded = std.json.encode<T>(value)
+    r.json_text(encoded)?
+}
+
+pub fn Request.form(move r: Request, fields: [(str, str)]) -> Request fails { Error } {
+    let encoded = ""
+    for i in 0u64..fields.len() {
+        if i > 0u64 {
+            encoded.push("&")
+        }
+        let (k, v) = fields[i]
+        encoded.push(url_encode_component(k))
+        encoded.push("=")
+        encoded.push(url_encode_component(v))
+    }
+    r.body = std.bytes.of_str(encoded)
+    try {
+        r.headers.set("content-type", "application/x-www-form-urlencoded")?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    r
+}
+
+pub fn Request.multipart(move r: Request, form: veil.http.MultipartForm) -> Request fails { Error } {
+    let ct = form.content_type()
+    r.body = form.encode()
+    try {
+        r.headers.set("content-type", ct)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    r
+}
+
+pub fn Request.version(move r: Request, v: HttpVersion) -> Request {
+    r.version = v
+    r
+}
+
+pub fn Request.intent(move r: Request, i: veil.browser.Intent) -> Request {
+    r.intent = i
+    r
+}
+
+pub fn Request.activation(move r: Request, a: veil.browser.Activation) -> Request {
+    r.activation = a
+    r
+}
+
+pub fn Request.timeout_ms(move r: Request, ms: u64) -> Request {
+    r.timeout_ns = .Some(std.u64.saturating_mul(ms, 1000000u64))
+    r
+}

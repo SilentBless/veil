@@ -1,0 +1,234 @@
+namespace tests.quic
+
+priv fn endpoint_configs(hybrid: bool) -> (veil.tls.ClientConfig, veil.tls.ServerConfig) fails { veil.quic.Error } {
+    let trust = veil.pki.TrustStore.new()
+    let (der, key) = try {
+        let (cert, signing) = veil.pki.localhost_self_signed_p256([37u8; 32], 1750000000i64)?
+        trust.add_der(cert)?
+        (cert, signing)
+    } catch { z => fail veil.quic.Error.Tls { kind: .Pki { kind: z } } }
+    let profile = veil.tls.ClientHelloSpec.chrome157()
+    let group = if hybrid { veil.tls.NamedGroup.X25519MlKem768 } else { veil.tls.NamedGroup.X25519 }
+    if !hybrid { profile.key_share_groups = [group].to_vec() }
+    let c = veil.tls.ClientConfig {
+        spec: move profile,
+        server_name: .Some("localhost"),
+        alpn_override: .Some(["h3"].to_vec()),
+        roots: move trust,
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 0u64,
+    }
+    let s = veil.tls.ServerConfig {
+        cert_chain: [der].to_vec(),
+        signing_key: key,
+        alpn_protocols: ["h3"].to_vec(),
+        supported_groups: [group].to_vec(),
+        cert_compression: .None,
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .None,
+        quic_transport_params: .None,
+        now_ms: 0u64,
+    }
+    (c, s)
+}
+
+priv fn endpoint_ids() -> (veil.quic.ConnectionId, veil.quic.ConnectionId, veil.quic.ConnectionId) fails { veil.quic.Error } {
+    (
+        veil.quic.ConnectionId.from_slice(b"client01")?,
+        veil.quic.ConnectionId.from_slice(b"server02")?,
+        veil.quic.ConnectionId.from_slice(b"original")?,
+    )
+}
+
+priv fn endpoint_pair_with_tp(hybrid: bool, client_tp: veil.quic.TransportParams) -> (veil.quic.Connection, veil.quic.Connection) fails { veil.quic.Error } {
+    let (cfg, srv) = endpoint_configs(hybrid)?
+    let (cid, sid, orig) = endpoint_ids()?
+    let c = veil.quic.Connection.connect(cfg, veil.tls.ClientRandomMaterial.from_seed([13u8; 32]), cid, orig, client_tp, 0u64)?
+    let s = veil.quic.Connection.accept(srv, veil.tls.ServerRandomMaterial.from_seed([14u8; 32]), sid, orig, veil.quic.TransportParams.default_server(orig, sid), false, 0u64)?
+    (c, s)
+}
+
+priv fn endpoint_pair(hybrid: bool) -> (veil.quic.Connection, veil.quic.Connection) fails { veil.quic.Error } {
+    let (cid, _, _) = endpoint_ids()?
+    endpoint_pair_with_tp(hybrid, veil.quic.TransportParams.chrome(cid))?
+}
+
+priv fn take_wire(mut c: veil.quic.Connection, now: u64) -> Vec<u8> fails { veil.quic.Error } {
+    let .Some(w) = c.poll_transmit(now)? else { fail veil.quic.Error.InvalidState }
+    w
+}
+
+priv fn exchange_pending(mut c: veil.quic.Connection, mut s: veil.quic.Connection, now: u64) fails { veil.quic.Error } {
+    for _ in 0u64..80u64 {
+        let a = c.poll_transmit(now)?
+        let b = s.poll_transmit(now)?
+        if a is .None && b is .None { return }
+        if a is .Some(w) { let _ = s.on_datagram(w, now)? }
+        if b is .Some(w) { let _ = c.on_datagram(w, now)? }
+    }
+    fail veil.quic.Error.InvalidState
+}
+
+test "hybrid Chrome QUIC fragments Initial CRYPTO, coalesces levels and exchanges bidirectional data" {
+    let (c, s) = endpoint_pair(true)?
+    let first = take_wire(mut c, 0u64)?
+    let second = take_wire(mut c, 0u64)?
+    assert(first.len() == 1200u64 && second.len() == 1200u64)
+    let _ = s.on_datagram(second, 1u64)?
+    let _ = s.on_datagram(first, 1u64)?
+    let coalesced = false
+    while s.poll_transmit(2u64)? is .Some(w) {
+        assert(w.len() <= 1200u64)
+        if veil.quic.split_coalesced_packets(w, 8u64)?.len() > 1u64 { coalesced = true }
+        let _ = c.on_datagram(w, 3u64)?
+    }
+    assert(coalesced)
+    exchange_pending(mut c, mut s, 4u64)?
+    assert(c.is_established() && s.is_established())
+    assert(c.negotiated_alpn() == .Some("h3"))
+    let .Some(tp) = c.peer_transport_params() else { fail veil.quic.Error.InvalidState }
+    assert(tp.initial_max_streams_bidi == 100u64)
+    let .Some(observed) = s.observed_client_hello() else { fail veil.quic.Error.InvalidState }
+    assert(observed.has_quic_tp && observed.sni == .Some("localhost"))
+    let id = c.open_stream(true)?
+    c.stream_send(id, b"request", true)?
+    exchange_pending(mut c, mut s, 5u64)?
+    let (a, fin) = s.stream_recv(id, 128u64)?
+    assert(a.view_of().eq(b"request") && fin)
+    s.stream_send(id, b"response", true)?
+    exchange_pending(mut c, mut s, 6u64)?
+    let (b, end) = c.stream_recv(id, 128u64)?
+    assert(b.view_of().eq(b"response") && end)
+    c.close(true, 9u64, b"finished")?
+    let events = s.on_datagram(take_wire(mut c, 7u64)?, 7u64)?
+    assert(events.len() == 1u64 && !s.is_established())
+    let .ConnectionClosed { is_app, error_code } = events[0] else { fail veil.quic.Error.InvalidState }
+    assert(is_app && error_code == 9u64)
+}
+
+test "seeded Chrome, Firefox, and Safari presets complete QUIC handshakes" {
+    let (cid, _, _) = endpoint_ids()?
+    let seed: [u8; 16] = [0x12u8, 0x34u8, 0x56u8, 0x04u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf0u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+
+    let (cc, cs) = endpoint_pair_with_tp(false, veil.quic.TransportParams.chrome_seeded(cid, seed))?
+    exchange_pending(mut cc, mut cs, 1u64)?
+    assert(cc.is_established() && cs.is_established())
+    let .Some(ctp) = cs.peer_transport_params() else { fail veil.quic.Error.InvalidState }
+    assert(ctp.grease_quic_bit && ctp.active_connection_id_limit == 4u64 && ctp.min_ack_delay_us == .Some(1000u64) && ctp.version_info is .Some(_) && ctp.grease_param is .Some(_))
+
+    let (fc, fs) = endpoint_pair_with_tp(false, veil.quic.TransportParams.firefox_seeded(cid, seed))?
+    exchange_pending(mut fc, mut fs, 1u64)?
+    assert(fc.is_established() && fs.is_established())
+    let .Some(ftp) = fs.peer_transport_params() else { fail veil.quic.Error.InvalidState }
+    assert(ftp.grease_quic_bit && ftp.initial_max_data == 25165824u64 && ftp.max_ack_delay_ms == 20u64 && ftp.version_info is .Some(_) && ftp.grease_param is .Some(_))
+
+    let (sc, ss) = endpoint_pair_with_tp(false, veil.quic.TransportParams.safari_seeded(cid, seed))?
+    exchange_pending(mut sc, mut ss, 1u64)?
+    assert(sc.is_established() && ss.is_established())
+    let .Some(stp) = ss.peer_transport_params() else { fail veil.quic.Error.InvalidState }
+    assert(!stp.grease_quic_bit && stp.initial_max_data == 16777216u64 && stp.initial_max_streams_uni == 8u64 && stp.grease_param is .Some(_))
+}
+
+test "Retry authenticates address and expiry, replays fragmented ClientHello once under new keys" {
+    let (cfg, srv) = endpoint_configs(true)?
+    let (cid, sid, orig) = endpoint_ids()?
+    let c = veil.quic.Connection.connect(cfg, veil.tls.ClientRandomMaterial.from_seed([31u8; 32]), cid, orig, veil.quic.TransportParams.chrome(cid), 0u64)?
+    let offered = veil.quic.inspect_packet_header(take_wire(mut c, 0u64)?, 8u64)?
+    let key = [24u8; 32]
+    let retry = veil.quic.build_stateless_retry(key, [41u8; 24], b"peer", offered.dcid, offered.scid, sid, 50u64)?
+    let _ = c.on_datagram(retry, 1u64)?
+    let first = take_wire(mut c, 2u64)?
+    let h = veil.quic.inspect_packet_header(first, 8u64)?
+    assert(h.dcid == sid && h.token.len() > 0u64)
+    assert((try veil.quic.verify_stateless_retry_token(key, b"other", h.token, 20u64, 55u64)) is .Err(veil.quic.Error.Transport { kind: .InvalidToken }))
+    assert((try veil.quic.verify_stateless_retry_token(key, b"peer", h.token, 20u64, 71u64)) is .Err(veil.quic.Error.Transport { kind: .InvalidToken }))
+    let odcid = veil.quic.verify_stateless_retry_token(key, b"peer", h.token, 20u64, 70u64)?
+    assert(odcid == orig)
+    let params = veil.quic.TransportParams.default_server(odcid, sid)
+    params.retry_scid = .Some(sid)
+    params.param_order.push(veil.quic.TP_RETRY_SCID)
+    let s = veil.quic.Connection.accept(srv, veil.tls.ServerRandomMaterial.from_seed([32u8; 32]), sid, odcid, params, true, 2u64)?
+    let _ = s.on_datagram(first, 3u64)?
+    let _ = c.on_datagram(retry, 3u64)?
+    exchange_pending(mut c, mut s, 4u64)?
+    assert(c.is_established() && s.is_established())
+}
+
+test "unvalidated server stops PTO probes within three times received UDP bytes" {
+    let (c, s) = endpoint_pair(false)?
+    let first = take_wire(mut c, 0u64)?
+    assert(first.len() == 1200u64)
+    let _ = s.on_datagram(first, 0u64)?
+    let sent = 0u64
+    let now = 1u64
+    for _ in 0u64..20u64 {
+        while s.poll_transmit(now)? is .Some(w) {
+            sent += w.len()
+            assert(sent <= 3600u64)
+        }
+        if s.is_amplification_blocked() { break }
+        let .Some(t) = s.next_timeout_ns() else { fail veil.quic.Error.InvalidState }
+        now = t
+        s.on_timeout(now)?
+    }
+    assert(s.is_amplification_blocked())
+    let .Some(probe) = c.next_timeout_ns() else { fail veil.quic.Error.InvalidState }
+    c.on_timeout(probe)?
+    let _ = s.on_datagram(take_wire(mut c, now)?, now)?
+    assert(!s.is_amplification_blocked())
+    assert(take_wire(mut s, now)?.len() > 0u64)
+}
+
+test "PTO recovers missing handshake flight and intact application data" {
+    let (c, s) = endpoint_pair(false)?
+    let _ = s.on_datagram(take_wire(mut c, 0u64)?, 0u64)?
+    let dropped = take_wire(mut s, 1u64)?
+    let packets = veil.quic.split_coalesced_packets(dropped, 8u64)?
+    assert(packets.len() == 2u64)
+    let (lo, hi) = packets[1]
+    assert(veil.quic.inspect_packet_header(dropped[lo..hi], 8u64)?.kind == .Handshake)
+    let t = 1u64
+    for _ in 0u64..6u64 {
+        if c.is_established() && s.is_established() { break }
+        let .Some(deadline) = s.next_timeout_ns() else { fail veil.quic.Error.InvalidState }
+        t = deadline
+        s.on_timeout(t)?
+        exchange_pending(mut c, mut s, t)?
+    }
+    assert(c.is_established() && s.is_established())
+    let id = s.open_stream(false)?
+    s.stream_send(id, b"lost in flight", true)?
+    let lost = take_wire(mut s, t)?
+    assert(veil.quic.inspect_packet_header(lost, 8u64)?.kind == .ShortOneRtt)
+    let .Some(u) = s.next_timeout_ns() else { fail veil.quic.Error.InvalidState }
+    s.on_timeout(u)?
+    exchange_pending(mut c, mut s, u)?
+    let (data, fin) = c.stream_recv(id, 32u64)?
+    assert(data.view_of().eq(b"lost in flight") && fin)
+}
+
+test "authenticated conflicting crypto bytes close the receiving endpoint" {
+    let (_, srv) = endpoint_configs(false)?
+    let (cid, sid, orig) = endpoint_ids()?
+    let s = veil.quic.Connection.accept(srv, veil.tls.ServerRandomMaterial.from_seed([14u8; 32]), sid, orig, veil.quic.TransportParams.default_server(orig, sid), false, 0u64)?
+    let (client_keys, _) = veil.quic.derive_initial_packet_keys(orig.as_slice())?
+
+    let f1: Vec<u8> = Vec.new()
+    veil.quic.encode_frame(.Crypto { offset: 100u64, data: b"abc".to_vec() }, mut f1)?
+    let p1: Vec<u8> = Vec.new()
+    veil.quic.encode_initial_packet(client_keys, veil.quic.QUIC_VERSION_1, orig, cid, [], 0u64, .None, f1.view_of(), 1200u64, mut p1)?
+    let _ = s.on_datagram(p1.view_of(), 1u64)?
+
+    let f2: Vec<u8> = Vec.new()
+    veil.quic.encode_frame(.Crypto { offset: 101u64, data: b"X".to_vec() }, mut f2)?
+    let p2: Vec<u8> = Vec.new()
+    veil.quic.encode_initial_packet(client_keys, veil.quic.QUIC_VERSION_1, orig, cid, [], 1u64, .None, f2.view_of(), 1200u64, mut p2)?
+    assert((try s.on_datagram(p2.view_of(), 2u64)) is .Err(veil.quic.Error.StreamOverlapConflict))
+    assert(s.poll_transmit(2u64)? is .None)
+    assert(!s.is_established())
+}

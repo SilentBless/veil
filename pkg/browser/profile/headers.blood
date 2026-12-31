@@ -1,0 +1,296 @@
+namespace veil.browser
+
+@derive(Copy, Eq)
+pub enum BrowserFamily {
+    Chrome
+    Firefox
+    Safari
+    Custom
+}
+
+/// Built-in browser fingerprint presets sourced from `0x676e67/wreq-util`
+/// (`commit 841010733d62ca064b256518385d93e44e4f1ade`).
+@derive(Copy, Eq)
+pub enum ProfileKind {
+    Chrome151
+    Chrome154
+    Chrome157
+    Firefox154
+    Firefox155
+    Firefox162
+    Safari26_4
+    Safari26
+    Safari27_3
+    Custom
+}
+
+pub fn ProfileKind.family(k: ProfileKind) -> BrowserFamily {
+    match k {
+        .Chrome151 | .Chrome154 | .Chrome157 => .Chrome,
+        .Firefox154 | .Firefox155 | .Firefox162 => .Firefox,
+        .Safari26_4 | .Safari26 | .Safari27_3 => .Safari,
+        .Custom => .Custom,
+    }
+}
+
+@derive(std.Json)
+pub struct ClientHintsMeta {
+    pub sec_ch_ua: str
+    pub sec_ch_ua_mobile: str
+    pub sec_ch_ua_platform: str
+    pub sec_ch_ua_full_version_list: str
+    pub sec_ch_ua_platform_version: str
+    pub sec_ch_ua_arch: str
+    pub sec_ch_ua_bitness: str
+    pub sec_ch_ua_model: str
+}
+
+@derive(std.Json)
+pub struct AcceptMatrix {
+    pub navigate: str
+    pub fetch: str
+    pub script: str
+    pub style: str
+    pub image: str
+    pub language: str
+    pub encoding: str
+}
+
+pub fn AcceptMatrix.for_intent(a: AcceptMatrix, intent: Intent) -> str {
+    match intent {
+        .Navigate => a.navigate.clone(),
+        .FormSubmit => a.navigate.clone(),
+        .SameOriginFetch => a.fetch.clone(),
+        .CrossOriginFetch => a.fetch.clone(),
+        .SubresourceScript => a.script.clone(),
+        .SubresourceStyle => a.style.clone(),
+        .SubresourceImage => a.image.clone(),
+    }
+}
+
+pub struct HeaderEmission {
+    pub kind: ProfileKind
+    pub framing: WireFraming
+    pub host: str
+    pub user_agent: str
+    pub accept: str
+    pub accept_language: str
+    pub accept_encoding: str
+    pub upgrade_insecure_requests: bool
+    pub origin: Option<str>
+    pub referer: Option<str>
+    pub cookie: Option<str>
+    pub priority: Option<str>
+    pub sec_fetch_site: Option<str>
+    pub sec_fetch_mode: Option<str>
+    pub sec_fetch_user: Option<str>
+    pub sec_fetch_dest: Option<str>
+    pub hints: Option<ClientHintsMeta>
+    pub opt_in_hints: Vec<str>
+    pub extra: veil.http.Headers
+}
+
+priv fn lowercase_ascii_name(name: str) -> str {
+    let raw = std.bytes.of_str(name)
+    let view = raw.view_of()
+    let out: Vec<u8> = Vec.with_capacity(view.len())
+    for i in 0u64..view.len() {
+        out.push(veil.http.ascii_lower_byte(view[i]))
+    }
+    try {
+        std.bytes.to_str(out.view_of())?.clone()
+    } catch {
+        std.Malformed { at: _ } => name.clone(),
+    }
+}
+
+priv fn wire_name(framing: WireFraming, h1_name: str, lower_name: str) -> str {
+    match framing {
+        .Http1 => h1_name.clone(),
+        .Multiplexed => lower_name.clone(),
+    }
+}
+
+priv fn has_hint(opt_in: [str], target: str) -> bool {
+    for i in 0u64..opt_in.len() {
+        if veil.http.ascii_eq_ignore_case_str(opt_in[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_header(mut out: veil.http.Headers, framing: WireFraming, h1_name: str, lower_name: str, val: str) -> () fails { veil.http.Error } {
+    out.append(wire_name(framing, h1_name, lower_name), val)?
+}
+
+priv fn push_override_or_default(
+    mut out: veil.http.Headers,
+    mut emitted: Vec<str>,
+    extra: veil.http.Headers,
+    framing: WireFraming,
+    h1_name: str,
+    lower_name: str,
+    default_val: str,
+) -> () fails { veil.http.Error } {
+    let chosen = extra.get(lower_name) ?? default_val
+    push_header(mut out, framing, h1_name, lower_name, chosen)?
+    emitted.push(lower_name.clone())
+}
+
+priv fn push_override_or_opt(
+    mut out: veil.http.Headers,
+    mut emitted: Vec<str>,
+    extra: veil.http.Headers,
+    framing: WireFraming,
+    h1_name: str,
+    lower_name: str,
+    default_val: Option<str>,
+) -> () fails { veil.http.Error } {
+    let chosen = match extra.get(lower_name) {
+        .Some(v) => Option.Some(v),
+        .None => default_val,
+    }
+    if chosen is .Some(v) {
+        push_header(mut out, framing, h1_name, lower_name, v)?
+        emitted.push(lower_name.clone())
+    }
+}
+
+priv fn emit_client_hints(
+    mut out: veil.http.Headers,
+    mut emitted: Vec<str>,
+    em: HeaderEmission,
+) -> () fails { veil.http.Error } {
+    let .Some(meta) = em.hints else {
+        return
+    }
+    let f = em.framing
+    push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua", "sec-ch-ua", meta.sec_ch_ua)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua-mobile", "sec-ch-ua-mobile", meta.sec_ch_ua_mobile)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua-platform", "sec-ch-ua-platform", meta.sec_ch_ua_platform)?
+
+    let opt = em.opt_in_hints.view_of()
+    if has_hint(opt, "sec-ch-ua-full-version-list") {
+        push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua-full-version-list", "sec-ch-ua-full-version-list", meta.sec_ch_ua_full_version_list)?
+    }
+    if has_hint(opt, "sec-ch-ua-platform-version") {
+        push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua-platform-version", "sec-ch-ua-platform-version", meta.sec_ch_ua_platform_version)?
+    }
+    if has_hint(opt, "sec-ch-ua-arch") {
+        push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua-arch", "sec-ch-ua-arch", meta.sec_ch_ua_arch)?
+    }
+    if has_hint(opt, "sec-ch-ua-bitness") {
+        push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua-bitness", "sec-ch-ua-bitness", meta.sec_ch_ua_bitness)?
+    }
+    if has_hint(opt, "sec-ch-ua-model") {
+        push_override_or_default(mut out, mut emitted, em.extra, f, "sec-ch-ua-model", "sec-ch-ua-model", meta.sec_ch_ua_model)?
+    }
+}
+
+priv fn already_emitted(emitted: [str], name: str) -> bool {
+    for i in 0u64..emitted.len() {
+        if veil.http.ascii_eq_ignore_case_str(emitted[i], name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_chrome_order(mut out: veil.http.Headers, mut emitted: Vec<str>, em: HeaderEmission) -> () fails { veil.http.Error } {
+    let f = em.framing
+    emit_client_hints(mut out, mut emitted, em)?
+    if em.upgrade_insecure_requests {
+        push_override_or_default(mut out, mut emitted, em.extra, f, "Upgrade-Insecure-Requests", "upgrade-insecure-requests", "1")?
+    }
+    push_override_or_default(mut out, mut emitted, em.extra, f, "User-Agent", "user-agent", em.user_agent)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept", "accept", em.accept)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Origin", "origin", em.origin)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Site", "sec-fetch-site", em.sec_fetch_site)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Mode", "sec-fetch-mode", em.sec_fetch_mode)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-User", "sec-fetch-user", em.sec_fetch_user)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Dest", "sec-fetch-dest", em.sec_fetch_dest)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Referer", "referer", em.referer)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept-Encoding", "accept-encoding", em.accept_encoding)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept-Language", "accept-language", em.accept_language)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Cookie", "cookie", em.cookie)?
+    if f == .Multiplexed {
+        push_override_or_opt(mut out, mut emitted, em.extra, f, "Priority", "priority", em.priority)?
+    }
+}
+
+priv fn emit_firefox_order(mut out: veil.http.Headers, mut emitted: Vec<str>, em: HeaderEmission) -> () fails { veil.http.Error } {
+    let f = em.framing
+    push_override_or_default(mut out, mut emitted, em.extra, f, "User-Agent", "user-agent", em.user_agent)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept", "accept", em.accept)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept-Language", "accept-language", em.accept_language)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept-Encoding", "accept-encoding", em.accept_encoding)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Referer", "referer", em.referer)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Origin", "origin", em.origin)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Cookie", "cookie", em.cookie)?
+    if em.upgrade_insecure_requests {
+        push_override_or_default(mut out, mut emitted, em.extra, f, "Upgrade-Insecure-Requests", "upgrade-insecure-requests", "1")?
+    }
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Dest", "sec-fetch-dest", em.sec_fetch_dest)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Mode", "sec-fetch-mode", em.sec_fetch_mode)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Site", "sec-fetch-site", em.sec_fetch_site)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-User", "sec-fetch-user", em.sec_fetch_user)?
+    if f == .Multiplexed {
+        push_override_or_opt(mut out, mut emitted, em.extra, f, "Priority", "priority", em.priority)?
+        push_override_or_default(mut out, mut emitted, em.extra, f, "TE", "te", "trailers")?
+    }
+}
+
+/// WebKit / Safari 18–27.3 header order (`header_initializer_for_18` & `header_initializer_for_27`).
+/// Source: `0x676e67/wreq-util` (`src/emulate/profile/safari/header.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+priv fn emit_safari_order(mut out: veil.http.Headers, mut emitted: Vec<str>, em: HeaderEmission) -> () fails { veil.http.Error } {
+    let f = em.framing
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Dest", "sec-fetch-dest", em.sec_fetch_dest)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "User-Agent", "user-agent", em.user_agent)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept", "accept", em.accept)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Referer", "referer", em.referer)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Origin", "origin", em.origin)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Site", "sec-fetch-site", em.sec_fetch_site)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Sec-Fetch-Mode", "sec-fetch-mode", em.sec_fetch_mode)?
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept-Language", "accept-language", em.accept_language)?
+    if f == .Multiplexed {
+        push_override_or_opt(mut out, mut emitted, em.extra, f, "Priority", "priority", em.priority)?
+    }
+    push_override_or_default(mut out, mut emitted, em.extra, f, "Accept-Encoding", "accept-encoding", em.accept_encoding)?
+    push_override_or_opt(mut out, mut emitted, em.extra, f, "Cookie", "cookie", em.cookie)?
+}
+
+/// Emits request headers in the native wire order of the target browser profile.
+pub fn emit_browser_headers(em: HeaderEmission) -> veil.http.Headers fails { veil.http.Error } {
+    let out = veil.http.Headers.with_capacity(20u64)
+    let emitted: Vec<str> = Vec.with_capacity(20u64)
+
+    if em.framing == .Http1 {
+        push_override_or_default(mut out, mut emitted, em.extra, .Http1, "Host", "host", em.host)?
+        push_override_or_default(mut out, mut emitted, em.extra, .Http1, "Connection", "connection", "keep-alive")?
+    } else {
+        emitted.push("host")
+        emitted.push("connection")
+    }
+
+    match em.kind.family() {
+        .Chrome => emit_chrome_order(mut out, mut emitted, em)?,
+        .Firefox => emit_firefox_order(mut out, mut emitted, em)?,
+        .Safari => emit_safari_order(mut out, mut emitted, em)?,
+        .Custom => emit_chrome_order(mut out, mut emitted, em)?,
+    }
+
+    for i in 0u64..em.extra.items.len() {
+        let item = em.extra.items[i]
+        if already_emitted(emitted.view_of(), item.name) {
+            continue
+        }
+        let name = match em.framing {
+            .Http1 => item.name.clone(),
+            .Multiplexed => lowercase_ascii_name(item.name),
+        }
+        out.append(name, item.value)?
+    }
+
+    out
+}

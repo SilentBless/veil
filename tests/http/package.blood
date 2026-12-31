@@ -1,0 +1,8 @@
+Package {
+    name: "tests.http"
+    version: "0.1.0"
+    caps: []
+    test_deps: [
+        Dep { name: "veil.http", caps: [] }
+    ]
+}

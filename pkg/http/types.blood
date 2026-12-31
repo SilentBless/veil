@@ -1,0 +1,234 @@
+namespace veil.http
+
+@derive(Copy, Eq)
+pub enum Method {
+    Get
+    Head
+    Post
+    Put
+    Delete
+    Patch
+    Options
+    Connect
+    Trace
+}
+
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+    }
+}
+
+pub fn slice_eq_str(raw: [u8], lit: str) -> bool {
+    if raw.len() != lit.len() { return false }
+    for i in 0u64..raw.len() {
+        if raw[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+pub fn Method.from_bytes(raw: [u8]) -> Option<Method> {
+    if slice_eq_str(raw, "GET") { return .Some(.Get) }
+    if slice_eq_str(raw, "HEAD") { return .Some(.Head) }
+    if slice_eq_str(raw, "POST") { return .Some(.Post) }
+    if slice_eq_str(raw, "PUT") { return .Some(.Put) }
+    if slice_eq_str(raw, "DELETE") { return .Some(.Delete) }
+    if slice_eq_str(raw, "PATCH") { return .Some(.Patch) }
+    if slice_eq_str(raw, "OPTIONS") { return .Some(.Options) }
+    if slice_eq_str(raw, "CONNECT") { return .Some(.Connect) }
+    if slice_eq_str(raw, "TRACE") { return .Some(.Trace) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum PseudoHeader {
+    Method
+    Authority
+    Scheme
+    Path
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+pub fn ascii_eq_ignore_case_str(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn ascii_slice_eq_ignore_case_str(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_tchar(c: u8) -> bool {
+    (c >= 0x30u8 && c <= 0x39u8)
+        || (c >= 0x41u8 && c <= 0x5au8)
+        || (c >= 0x61u8 && c <= 0x7au8)
+        || c == 0x21u8 || c == 0x23u8 || c == 0x24u8
+        || c == 0x25u8 || c == 0x26u8 || c == 0x27u8
+        || c == 0x2au8 || c == 0x2bu8 || c == 0x2du8
+        || c == 0x2eu8 || c == 0x5eu8 || c == 0x5fu8
+        || c == 0x60u8 || c == 0x7cu8 || c == 0x7eu8
+}
+
+/// Validates RFC 9110 Section 5.6.2 header field name (`tchar`) and rejects CTL/CR/LF.
+pub fn validate_header_name(name: [u8]) -> () fails { Error } {
+    if name.len() == 0u64 { fail Error.MalformedHeader }
+    for i in 0u64..name.len() {
+        if !is_tchar(name[i]) { fail Error.HeaderInjection }
+    }
+}
+
+pub fn validate_header_name_str(name: str) -> () fails { Error } {
+    if name.len() == 0u64 { fail Error.MalformedHeader }
+    for i in 0u64..name.len() {
+        if !is_tchar(name.byte(i)) { fail Error.HeaderInjection }
+    }
+}
+
+priv fn is_valid_header_value_byte(c: u8) -> bool {
+    if c == 0u8 || c == 0x0du8 || c == 0x0au8 || c == 0x7fu8 { return false }
+    if c < 0x20u8 && c != 0x09u8 { return false }
+    true
+}
+
+/// Validates RFC 9110 Section 5.5 header field value (rejects NUL, CR, LF, and raw CTLs except HTAB).
+pub fn validate_header_value(val: [u8]) -> () fails { Error } {
+    for i in 0u64..val.len() {
+        if !is_valid_header_value_byte(val[i]) { fail Error.HeaderInjection }
+    }
+}
+
+pub fn validate_header_value_str(val: str) -> () fails { Error } {
+    for i in 0u64..val.len() {
+        if !is_valid_header_value_byte(val.byte(i)) { fail Error.HeaderInjection }
+    }
+}
+
+/// One HTTP header preserving exact wire casing and insertion order (critical for browser fingerprinting).
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Ordered HTTP header list preserving exact browser emission order and duplicate headers (`Set-Cookie`, etc.).
+pub struct Headers {
+    pub items: Vec<Header>
+}
+
+pub fn Headers.new() -> Headers {
+    Headers { items: Vec.new() }
+}
+
+pub fn Headers.with_capacity(cap: u64) -> Headers {
+    Headers { items: Vec.with_capacity(cap) }
+}
+
+pub fn Headers.len(h: Headers) -> u64 {
+    h.items.len()
+}
+
+/// Appends a validated header preserving exact name casing and order.
+pub fn Headers.append(mut h: Headers, name: str, value: str) -> () fails { Error } {
+    validate_header_name_str(name)?
+    validate_header_value_str(value)?
+    h.items.push(Header { name: name.clone(), value: value.clone() })
+}
+
+/// Replaces the first matching header in place (preserving its wire slot) or appends at the end.
+pub fn Headers.set(mut h: Headers, name: str, value: str) -> () fails { Error } {
+    validate_header_name_str(name)?
+    validate_header_value_str(value)?
+    let replaced = false
+    let keep: Vec<Header> = Vec.with_capacity(h.items.len() + 1u64)
+    for i in 0u64..h.items.len() {
+        if ascii_eq_ignore_case_str(h.items[i].name, name) {
+            if !replaced {
+                keep.push(Header { name: name.clone(), value: value.clone() })
+                replaced = true
+            }
+        } else {
+            keep.push(h.items[i].clone())
+        }
+    }
+    if !replaced {
+        keep.push(Header { name: name.clone(), value: value.clone() })
+    }
+    h.items = move keep
+}
+
+pub fn Headers.remove(mut h: Headers, name: str) {
+    let keep: Vec<Header> = Vec.with_capacity(h.items.len())
+    for i in 0u64..h.items.len() {
+        if !ascii_eq_ignore_case_str(h.items[i].name, name) {
+            keep.push(h.items[i].clone())
+        }
+    }
+    h.items = move keep
+}
+
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    for i in 0u64..h.items.len() {
+        if ascii_eq_ignore_case_str(h.items[i].name, name) {
+            return .Some(h.items[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Headers.get_all(h: Headers, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..h.items.len() {
+        if ascii_eq_ignore_case_str(h.items[i].name, name) {
+            out.push(h.items[i].value.clone())
+        }
+    }
+    out
+}
+
+pub fn Headers.contains(h: Headers, name: str) -> bool {
+    for i in 0u64..h.items.len() {
+        if ascii_eq_ignore_case_str(h.items[i].name, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub struct RequestHead {
+    pub method: Method
+    pub scheme: str
+    pub authority: str
+    pub path: str
+    pub headers: Headers
+}
+
+pub struct ResponseHead {
+    pub status: u16
+    pub reason: str
+    pub headers: Headers
+}

@@ -1,0 +1,142 @@
+namespace veil.quic
+
+const INITIAL_RTT_NS: u64 = 333000000u64
+const GRANULARITY_NS: u64 = 1000000u64
+const DEFAULT_MAX_ACK_DELAY_NS: u64 = 25000000u64
+const INITIAL_WINDOW_PACKETS: u64 = 10u64
+const MIN_WINDOW_PACKETS: u64 = 2u64
+const INITIAL_WINDOW_FLOOR_BYTES: u64 = 14720u64
+
+fn time_sum(a: u64, b: u64) -> u64 {
+    a + std.num.min(b, std.u64.MAX - a)
+}
+
+priv fn weighted(old: u64, sample: u64, divisor: u64) -> u64 {
+    if sample >= old {
+        old + (sample - old) / divisor
+    } else {
+        let d = old - sample
+        let rem = if d % divisor == 0u64 { 0u64 } else { 1u64 }
+        old - d / divisor - rem
+    }
+}
+
+@derive(Copy)
+pub struct RttEstimator {
+    pub latest_ns: u64
+    pub smoothed_ns: u64
+    pub variance_ns: u64
+    pub min_ns: u64
+    pub max_ack_delay_ns: u64
+    sampled: bool
+}
+
+pub fn RttEstimator.new() -> RttEstimator {
+    RttEstimator {
+        latest_ns: INITIAL_RTT_NS,
+        smoothed_ns: INITIAL_RTT_NS,
+        variance_ns: INITIAL_RTT_NS / 2u64,
+        min_ns: std.u64.MAX,
+        max_ack_delay_ns: DEFAULT_MAX_ACK_DELAY_NS,
+        sampled: false,
+    }
+}
+
+pub fn RttEstimator.update(mut r: RttEstimator, latest_ns: u64, ack_delay_ns: u64, handshake_confirmed: bool) {
+    r.latest_ns = latest_ns
+    r.min_ns = std.num.min(r.min_ns, latest_ns)
+    if !r.sampled {
+        r.smoothed_ns = latest_ns
+        r.variance_ns = latest_ns / 2u64
+        r.sampled = true
+        return
+    }
+    let delay = if handshake_confirmed {
+        std.num.min(ack_delay_ns, r.max_ack_delay_ns)
+    } else {
+        ack_delay_ns
+    }
+    let sample = if latest_ns - r.min_ns >= delay {
+        latest_ns - delay
+    } else {
+        latest_ns
+    }
+    let diff = std.num.max(sample, r.smoothed_ns) - std.num.min(sample, r.smoothed_ns)
+    r.variance_ns = weighted(r.variance_ns, diff, 4u64)
+    r.smoothed_ns = weighted(r.smoothed_ns, sample, 8u64)
+}
+
+pub fn RttEstimator.pto_base_ns(r: RttEstimator) -> u64 {
+    let variance = time_sum(r.variance_ns, r.variance_ns)
+    time_sum(r.smoothed_ns, std.num.max(GRANULARITY_NS, time_sum(variance, variance)))
+}
+
+@derive(Copy)
+pub struct CongestionController {
+    pub cwnd: u64
+    pub ssthresh: u64
+    pub bytes_in_flight: u64
+    pub recovery_start_ns: Option<u64>
+    mss: u64
+    avoidance_credit: u64
+}
+
+pub fn CongestionController.new(max_datagram_size: u64) -> CongestionController {
+    let mss = std.num.clamp(max_datagram_size, MIN_INITIAL_DATAGRAM_BYTES, MAX_UDP_PAYLOAD_SIZE)
+    CongestionController {
+        cwnd: std.num.min(
+            INITIAL_WINDOW_PACKETS * mss,
+            std.num.max(MIN_WINDOW_PACKETS * mss, INITIAL_WINDOW_FLOOR_BYTES),
+        ),
+        ssthresh: std.u64.MAX,
+        bytes_in_flight: 0u64,
+        recovery_start_ns: .None,
+        mss,
+        avoidance_credit: 0u64,
+    }
+}
+
+pub fn CongestionController.can_send(cc: CongestionController, bytes: u64) -> bool {
+    cc.bytes_in_flight <= cc.cwnd && bytes <= cc.cwnd - cc.bytes_in_flight
+}
+
+pub fn CongestionController.on_packet_sent(mut cc: CongestionController, bytes: u64) {
+    cc.bytes_in_flight += bytes
+}
+
+priv fn in_recovery(cc: CongestionController, sent_ns: u64) -> bool {
+    if cc.recovery_start_ns is .Some(t) {
+        return sent_ns <= t
+    }
+    false
+}
+
+pub fn CongestionController.on_packets_acked(mut cc: CongestionController, bytes: u64, time_sent_ns: u64) {
+    cc.bytes_in_flight -= bytes
+    if in_recovery(cc, time_sent_ns) {
+        return
+    }
+    if cc.cwnd < cc.ssthresh {
+        cc.cwnd = time_sum(cc.cwnd, bytes)
+        return
+    }
+    cc.avoidance_credit = time_sum(cc.avoidance_credit, bytes)
+    loop {
+        if cc.avoidance_credit < cc.cwnd {
+            break
+        }
+        cc.avoidance_credit -= cc.cwnd
+        cc.cwnd = time_sum(cc.cwnd, cc.mss)
+    }
+}
+
+pub fn CongestionController.on_packets_lost(mut cc: CongestionController, bytes: u64, time_sent_ns: u64, now_ns: u64) {
+    cc.bytes_in_flight -= bytes
+    if in_recovery(cc, time_sent_ns) {
+        return
+    }
+    cc.recovery_start_ns = .Some(now_ns)
+    cc.cwnd = std.num.max(MIN_WINDOW_PACKETS * cc.mss, cc.cwnd / 2u64)
+    cc.ssthresh = cc.cwnd
+    cc.avoidance_credit = 0u64
+}

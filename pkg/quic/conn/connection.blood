@@ -1,0 +1,552 @@
+namespace veil.quic
+
+priv const MAX_CRYPTO_BUFFER_WINDOW: u64 = 16777219u64
+priv const MAX_RETRY_TOKEN_LEN: u64 = 1100u64
+priv const SHORT_RESERVED_BITS_MASK: u8 = 0x18u8
+priv const LONG_RESERVED_BITS_MASK: u8 = 0x0cu8
+priv const STREAM_FRAME_CHUNK_LEN: u64 = 1024u64
+priv const APPLICATION_ERROR_IN_HANDSHAKE: u64 = 0x0cu64
+priv const MAX_CLOSE_REASON_LEN: u64 = 800u64
+priv const DEFAULT_PEER_MAX_STREAMS_UNI: u64 = 0u64
+
+pub enum Event {
+    HandshakeCompleted { alpn: Option<str> }
+    StreamReadable { stream_id: u64 }
+    ConnectionClosed { is_app: bool, error_code: u64 }
+}
+
+priv enum TlsDriver {
+    Client(veil.tls.ClientEngine)
+    Server(veil.tls.ServerEngine)
+    Wiped
+}
+
+priv fn TlsDriver.feed(mut d: TlsDriver, level: veil.tls.EncryptionLevel, bytes: [u8]) -> veil.tls.EngineStepOutput fails { Error } {
+    let cur = move d
+    d = .Wiped
+    try {
+        match move cur {
+            .Client(e) => {
+                let step = e.feed(level, bytes)?
+                d = .Client(move e)
+                step
+            },
+            .Server(e) => {
+                let step = e.feed(level, bytes)?
+                d = .Server(move e)
+                step
+            },
+            .Wiped => fail veil.tls.Error.InvalidState,
+        }
+    } catch { z => fail Error.Tls { kind: z } }
+}
+
+priv fn TlsDriver.wipe(mut d: TlsDriver) {
+    let cur = move d
+    d = .Wiped
+    match move cur {
+        .Client(e) => e.wipe(),
+        .Server(e) => e.wipe(),
+        .Wiped => {},
+    }
+}
+
+priv struct CidState {
+    local: ConnectionId
+    original: ConnectionId
+    peer: ConnectionId
+    peer_known: bool = false
+    retry_id: Option<ConnectionId> = .None
+    token: Vec<u8> = Vec.new()
+}
+
+pub struct Connection {
+    server: bool
+    tls: TlsDriver
+    cids: CidState
+    spaces: SpaceBook
+    watch: PathWatch
+    first_hello: Vec<u8> = Vec.new()
+    local_tp: TransportParams
+    peer_tp: Option<TransportParams> = .None
+    streams: StreamTable
+    acks: AckTracker = AckTracker.new()
+    loss: LossManager = LossManager.new(MIN_INITIAL_DATAGRAM_BYTES)
+    probe: bool = false
+    established: bool = false
+    ech_accepted: bool = false
+    closed: bool = false
+    closing: bool = false
+    alpn: Option<str> = .None
+    observed: Option<veil.tls.ObservedClientHello> = .None
+}
+
+priv fn Connection.discard_space(mut c: Connection, i: u64) {
+    c.spaces.discard(i)
+    c.loss.drop_space(space_to_pn(i))
+}
+
+priv fn Connection.create(server: bool, move tls: TlsDriver, scid: ConnectionId, odcid: ConnectionId, tp: TransportParams, validated: bool, now_ns: u64) -> Connection fails { Error } {
+    let c = Connection {
+        server,
+        tls: move tls,
+        cids: CidState { local: scid, original: odcid, peer: odcid },
+        spaces: SpaceBook.new(),
+        watch: PathWatch.new(validated, tp.max_idle_timeout_ms, now_ns),
+        local_tp: tp.clone(),
+        streams: StreamTable.new(server, tp, tp),
+    }
+    let key_cid = if server { tp.retry_scid ?? odcid } else { odcid }
+    c.spaces.install_initial_keys(server, key_cid)?
+    c
+}
+
+pub fn Connection.connect(tls_cfg: veil.tls.ClientConfig, tls_rand: veil.tls.ClientRandomMaterial, local_scid: ConnectionId, initial_dcid: ConnectionId, local_tp: TransportParams, now_ns: u64) -> Connection fails { Error } {
+    let cfg = tls_cfg.clone()
+    cfg.quic_transport_params = .Some(local_tp.encode()?)
+    let (engine, out) = try { veil.tls.ClientEngine.start(cfg, tls_rand)? } catch { z => fail Error.Tls { kind: z } }
+    let driver: TlsDriver = .Client(move engine)
+    let c = Connection.create(false, move driver, local_scid, initial_dcid, local_tp, true, now_ns)?
+    let events: Vec<Event> = Vec.new()
+    c.apply_tls_output(out, mut events)?
+    c
+}
+
+pub fn Connection.accept(tls_cfg: veil.tls.ServerConfig, tls_rand: veil.tls.ServerRandomMaterial, local_scid: ConnectionId, client_orig_dcid: ConnectionId, local_tp: TransportParams, address_validated: bool, now_ns: u64) -> Connection fails { Error } {
+    let cfg = tls_cfg.clone()
+    cfg.quic_transport_params = .Some(local_tp.encode()?)
+    let driver: TlsDriver = .Server(veil.tls.ServerEngine.new(cfg, tls_rand))
+    Connection.create(true, move driver, local_scid, client_orig_dcid, local_tp, address_validated, now_ns)?
+}
+
+priv fn Connection.apply_tls_output(mut c: Connection, o: veil.tls.EngineStepOutput, mut events: Vec<Event>) fails { Error } {
+    if o.rx_secret is .Some((level, secret)) { c.spaces.set_rx_key(level, secret)? }
+    if o.tx_secret is .Some((level, secret)) { c.spaces.set_tx_key(level, secret)? }
+    for chunk in o.tx {
+        let i = level_to_space(chunk.level)
+        if !c.server && i == 0u64 && !c.cids.peer_known {
+            c.first_hello.push_bytes(chunk.bytes)
+        }
+        c.spaces.queue_crypto(i, chunk.bytes)
+    }
+    if o.peer_quic_tp is .Some(raw) {
+        let tp = TransportParams.decode(raw, !c.server)?
+        if tp.initial_scid != .Some(c.cids.peer) || (!c.server && (tp.original_dcid != .Some(c.cids.original) || tp.retry_scid != c.cids.retry_id)) {
+            fail Error.Transport { kind: .TransportParameterError }
+        }
+        c.streams = StreamTable.new(c.server, tp, c.local_tp)
+        c.watch.negotiate_idle_timeout(tp.max_idle_timeout_ms)
+        c.loss.rtt.max_ack_delay_ns = tp.max_ack_delay_ms * 1000000u64
+        c.peer_tp = .Some(move tp)
+    }
+    if o.ech_accepted { c.ech_accepted = true }
+    if o.negotiated_alpn is .Some(a) { c.alpn = .Some(a.clone()) }
+    if o.observed_client_hello is .Some(obs) { c.observed = .Some(obs.clone()) }
+    if o.handshake_complete {
+        c.established = true
+        events.push(.HandshakeCompleted { alpn: c.alpn.clone() })
+        if c.server {
+            c.spaces.spaces[2].pending.push(.HandshakeDone)
+            c.loss.handshake_confirmed = true
+            c.discard_space(1u64)
+        }
+    }
+}
+
+priv fn Connection.crypto_input(mut c: Connection, i: u64, offset: u64, data: [u8], mut events: Vec<Event>) fails { Error } {
+    // Limit sparse CRYPTO buffering to the TLS handshake message limit.
+    if sat_add(offset, data.len()) > sat_add(c.spaces.spaces[i].input.contiguous_offset(), MAX_CRYPTO_BUFFER_WINDOW) {
+        fail Error.Transport { kind: .CryptoBufferExceeded }
+    }
+    c.spaces.spaces[i].input.push(offset, data, false)?
+    let (bytes, _) = c.spaces.spaces[i].input.read_available(std.u64.MAX)
+    if bytes.len() == 0u64 { return }
+    let step = c.tls.feed(space_to_level(i), bytes)?
+    c.apply_tls_output(step, mut events)?
+}
+
+priv fn Connection.handle_retry(mut c: Connection, wire: [u8]) fails { Error } {
+    if c.server || c.cids.peer_known || c.cids.retry_id is .Some(_) { return }
+    let .Ok(pair) = (try verify_retry_packet(c.cids.original, wire)) else { return }
+    let (id, token) = pair
+    if id == c.cids.original || token.len() > MAX_RETRY_TOKEN_LEN { return }
+    c.cids.retry_id = .Some(id)
+    c.cids.peer = id
+    c.cids.token = move token
+    c.spaces.install_initial_keys(false, id)?
+    c.loss = LossManager.new(MIN_INITIAL_DATAGRAM_BYTES)
+    c.spaces.spaces[0].pending.clear()
+    c.spaces.spaces[0].pending.push(.Crypto { offset: 0u64, data: c.first_hello.clone() })
+}
+
+priv fn Connection.receive_frame(mut c: Connection, i: u64, f: Frame, now_ns: u64, mut events: Vec<Event>) fails { Error } {
+    match f {
+        .Crypto { offset, data } => c.crypto_input(i, offset, data, mut events)?,
+        .Ack { largest_acked, ranges, ack_delay, ecn: _ } => {
+            // A preceding CRYPTO frame in this packet may have discarded the space.
+            if c.spaces.spaces[i].tx is .None { return }
+            let delay = 0u64
+            if i == 2u64 {
+                if c.peer_tp is .Some(tp) { delay = sat_mul(ack_delay, 1000u64 << tp.ack_delay_exponent) }
+            }
+            let lost = c.loss.on_ack_received(space_to_pn(i), ranges, delay, now_ns)?
+            c.spaces.spaces[i].largest_ack = .Some(std.num.max(largest_acked, c.spaces.spaces[i].largest_ack ?? 0u64))
+            c.spaces.requeue_lost(i, lost)
+        },
+        .Stream { stream_id, offset, data, fin } => {
+            c.streams.receive(stream_id, offset, data, fin)?
+            events.push(.StreamReadable { stream_id })
+        },
+        .MaxData { max_data } => c.streams.update_max_data(max_data),
+        .MaxStreamData { stream_id, max_data } => c.streams.update_max_stream_data(stream_id, max_data)?,
+        .MaxStreams { bidi, max_streams } => c.streams.update_max_streams(bidi, max_streams)?,
+        .PathChallenge { data } => c.spaces.spaces[2].pending.push(.PathResponse { data }),
+        .HandshakeDone => {
+            if c.server || !c.established { fail Error.Transport { kind: .ProtocolViolation } }
+            if !c.loss.handshake_confirmed {
+                c.loss.handshake_confirmed = true
+                c.discard_space(1u64)
+            }
+        },
+        .ConnectionClose { is_app, error_code, frame_type: _, reason: _ } => {
+            c.wipe()
+            events.push(.ConnectionClosed { is_app, error_code })
+        },
+        _ => {},
+    }
+}
+
+pub fn Connection.on_datagram(mut c: Connection, datagram: [u8], now_ns: u64) -> Vec<Event> fails { Error } {
+    let events: Vec<Event> = Vec.new()
+    if c.closed || c.closing { return events }
+    let at = 0u64
+    let credited = false
+    while at < datagram.len() && !c.closed {
+        let .Ok(h) = (try inspect_packet_header_with_grease(datagram[at..], c.cids.local.len.to_u64(), c.local_tp.grease_quic_bit)) else { break }
+        let pkt = datagram[at..at + h.packet_total_len]
+        at += h.packet_total_len
+        if h.dcid != c.cids.local && !(c.server && h.kind == .Initial && h.dcid == c.cids.original && c.local_tp.retry_scid is .None) {
+            continue
+        }
+        if h.kind == .Retry {
+            c.handle_retry(pkt)?
+            continue
+        }
+        if h.kind == .ZeroRtt || h.kind == .VersionNegotiation { continue }
+        let i = if h.kind == .Initial { 0u64 } else if h.kind == .Handshake { 1u64 } else { 2u64 }
+        if c.server && i == 0u64 && datagram.len() < MIN_INITIAL_DATAGRAM_BYTES { continue }
+        if i < 2u64 && c.cids.peer_known && h.scid != c.cids.peer { continue }
+        let .Some(k) = c.spaces.spaces[i].rx else { continue }
+        let .Ok(opened) = (try open_quic_packet(k, pkt, h.pn_offset, c.spaces.spaces[i].largest_rx)) else { continue }
+        let (flags, pn, plain) = opened
+        if !credited {
+            c.watch.on_rx_datagram(datagram.len())
+            credited = true
+        }
+        if !c.cids.peer_known && i == 0u64 {
+            c.cids.peer = h.scid
+            c.cids.peer_known = true
+            c.first_hello.clear()
+        }
+        if c.server && i > 0u64 {
+            c.watch.mark_validated()
+            if c.spaces.spaces[0].rx is .Some(_) { c.discard_space(0u64) }
+        }
+        try {
+            let reserved_mask = if i == 2u64 { SHORT_RESERVED_BITS_MASK } else { LONG_RESERVED_BITS_MASK }
+            if (flags & reserved_mask) != 0u8 {
+                fail Error.Transport { kind: .ProtocolViolation }
+            }
+            let frames = decode_frames(plain, space_to_level(i))?
+            let eliciting = false
+            for f in frames { eliciting = eliciting || f.is_ack_eliciting() }
+            if c.acks.record(space_to_pn(i), pn, eliciting)? {
+                c.spaces.spaces[i].largest_rx = .Some(std.num.max(pn, c.spaces.spaces[i].largest_rx ?? 0u64))
+                c.watch.on_rx_valid_packet(now_ns)
+                for f in frames {
+                    if c.closed { break }
+                    c.receive_frame(i, f, now_ns, mut events)?
+                }
+            }
+        } catch {
+            z => {
+                c.wipe()
+                fail z
+            },
+        }
+    }
+    events
+}
+
+priv struct Payload {
+    bytes: Vec<u8> = Vec.new()
+    count: u64 = 0u64
+    eliciting: bool = false
+    size: u64 = 0u64
+}
+
+priv fn Connection.packet_size(c: Connection, i: u64, n: u64) -> u64 fails { Error } {
+    let sp = c.spaces.spaces[i]
+    let sealed = std.num.max(20u64, packet_number_wire_len(sp.next_pn, sp.largest_ack) + n + 16u64)
+    if i == 2u64 { return 1u64 + c.cids.peer.len.to_u64() + sealed }
+    let base = 7u64 + c.cids.peer.len.to_u64() + c.cids.local.len.to_u64() + varint_len(sealed)? + sealed
+    if i == 0u64 { return base + c.cids.token.len() + varint_len(c.cids.token.len())? }
+    base
+}
+
+priv fn frame_part(f: Frame, start: u64, end: u64) -> Frame fails { Error } {
+    match f {
+        .Crypto { offset, data } => Frame.Crypto { offset: offset + start, data: data[start..end].to_vec() },
+        .Stream { stream_id, offset, data, fin } => Frame.Stream { stream_id, offset: offset + start, data: data[start..end].to_vec(), fin: fin && end == data.len() },
+        _ => fail Error.InvalidState,
+    }
+}
+
+priv fn Connection.prepare_payload(mut c: Connection, i: u64, room: u64) -> Payload fails { Error } {
+    let p = Payload {}
+    if c.spaces.spaces[i].tx is .None { return p }
+    if c.acks.ack_eliciting_since_last_ack(space_to_pn(i)) != 0u64 {
+        let ranges = c.acks.build_ranges(space_to_pn(i))
+        let ack = Frame.Ack { largest_acked: ranges[0].largest, ack_delay: 0u64, ranges: move ranges, ecn: .None }
+        if c.spaces.spaces[i].pending.len() != 0u64 && c.spaces.spaces[i].pending[0] is .Ack {
+            c.spaces.spaces[i].pending[0] = move ack
+        } else {
+            try { c.spaces.spaces[i].pending.insert(0u64, move ack)? } catch { _ => fail Error.InvalidState }
+        }
+    }
+    while p.count < c.spaces.spaces[i].pending.len() {
+        let f = c.spaces.spaces[i].pending[p.count]
+        let raw: Vec<u8> = Vec.new()
+        encode_frame(f, mut raw)?
+        if c.packet_size(i, p.bytes.len() + raw.len())? > room {
+            let n = match f {
+                .Crypto { offset: _, data } => data.len(),
+                .Stream { stream_id: _, offset: _, fin: _, data } => data.len(),
+                _ => 0u64,
+            }
+            let overhead = c.packet_size(i, p.bytes.len() + raw.len())? - n
+            if room <= overhead || n == 0u64 { break }
+            let take = std.num.min(n, room - overhead)
+            let first = frame_part(f, 0u64, take)?
+            let rest = frame_part(f, take, n)?
+            raw.clear()
+            encode_frame(first, mut raw)?
+            c.spaces.spaces[i].pending[p.count] = move first
+            try { c.spaces.spaces[i].pending.insert(p.count + 1u64, move rest)? } catch { _ => fail Error.InvalidState }
+        }
+        p.eliciting = p.eliciting || c.spaces.spaces[i].pending[p.count].is_ack_eliciting()
+        p.bytes.push_bytes(raw)
+        p.count += 1u64
+    }
+    if p.count != 0u64 { p.size = c.packet_size(i, p.bytes.len())? }
+    p
+}
+
+pub fn Connection.poll_transmit(mut c: Connection, now_ns: u64) -> Option<Vec<u8>> fails { Error } {
+    if c.closed { return .None }
+    let parts: Vec<Payload> = Vec.new()
+    let total = 0u64
+    let eliciting = false
+    for i in 0u64..PACKET_SPACE_COUNT {
+        let p = c.prepare_payload(i, MIN_INITIAL_DATAGRAM_BYTES - total)?
+        total += p.size
+        eliciting = eliciting || p.eliciting
+        parts.push(move p)
+    }
+    if total == 0u64 { return .None }
+    let pad = parts[0].count > 0u64 && (!c.server || parts[0].eliciting)
+    let size = if pad { MIN_INITIAL_DATAGRAM_BYTES } else { total }
+    if !c.watch.can_transmit(size) { return .None }
+    if eliciting && !c.probe && !c.loss.cc.can_send(size) { return .None }
+    let wire: Vec<u8> = Vec.with_capacity(size)
+    for i in 0u64..3u64 {
+        let p = parts[i]
+        if p.count == 0u64 { continue }
+        let .Some(k) = c.spaces.spaces[i].tx else { fail Error.InvalidState }
+        let pn = c.spaces.spaces[i].next_pn
+        let largest_ack = c.spaces.spaces[i].largest_ack
+        let before = wire.len()
+        if i == 0u64 {
+            encode_initial_packet(k, QUIC_VERSION_1, c.cids.peer, c.cids.local, c.cids.token, pn, largest_ack, p.bytes, if pad { p.size + size - total } else { 0u64 }, mut wire)?
+        } else if i == 1u64 {
+            encode_handshake_packet(k, QUIC_VERSION_1, c.cids.peer, c.cids.local, pn, largest_ack, p.bytes, mut wire)?
+        } else {
+            encode_short_packet(k, false, c.cids.peer, pn, largest_ack, p.bytes, mut wire)?
+        }
+        let frames: Vec<Frame> = Vec.new()
+        for at in 0u64..p.count {
+            let f = c.spaces.spaces[i].pending[at]
+            if f.is_ack_eliciting() { frames.push(f.clone()) }
+        }
+        if p.count == c.spaces.spaces[i].pending.len() {
+            c.spaces.spaces[i].pending.clear()
+        } else {
+            c.spaces.spaces[i].pending = c.spaces.spaces[i].pending[p.count..].to_vec()
+        }
+        c.loss.on_packet_sent(space_to_pn(i), SentPacketRecord {
+            pn,
+            time_sent_ns: now_ns,
+            bytes: wire.len() - before,
+            ack_eliciting: p.eliciting,
+            in_flight: p.eliciting || (i == 0u64 && pad),
+            frames: move frames,
+        })?
+        c.spaces.spaces[i].next_pn += 1u64
+    }
+    if !c.server && parts[1].count != 0u64 && c.spaces.spaces[0].tx is .Some(_) {
+        c.discard_space(0u64)
+    }
+    c.watch.on_tx_datagram(wire.len(), eliciting, now_ns)
+    c.probe = false
+    if c.closing { c.wipe() }
+    .Some(move wire)
+}
+
+pub fn Connection.next_timeout_ns(c: Connection) -> Option<u64> {
+    if c.closed { return .None }
+    let next = c.watch.idle_deadline(c.loss.rtt.pto_base_ns())
+    if c.loss.next_loss_deadline_ns() is .Some((_, t)) {
+        next = .Some(std.num.min(next ?? std.u64.MAX, t))
+    }
+    if !c.watch.blocked {
+        if c.loss.next_pto_deadline_ns() is .Some((_, t)) {
+            next = .Some(std.num.min(next ?? std.u64.MAX, t))
+        }
+    }
+    next
+}
+
+pub fn Connection.on_timeout(mut c: Connection, now_ns: u64) fails { Error } {
+    if c.closed { return }
+    if c.watch.idle_deadline(c.loss.rtt.pto_base_ns()) is .Some(t) {
+        if now_ns >= t {
+            c.wipe()
+            return
+        }
+    }
+    if c.loss.next_loss_deadline_ns() is .Some((s, t)) {
+        if now_ns >= t {
+            let lost = c.loss.detect_lost(s, now_ns)?
+            c.spaces.requeue_lost(pn_to_space(s), lost)
+            return
+        }
+    }
+    if !c.watch.blocked {
+        if c.loss.next_pto_deadline_ns() is .Some((s, t)) {
+            if now_ns >= t && !c.probe {
+                let i = pn_to_space(s)
+                let queued = for packet in c.loss.spaces[i].sent {
+                    if packet.frames.len() != 0u64 {
+                        for f in packet.frames { c.spaces.spaces[i].pending.push(f.clone()) }
+                        break true
+                    }
+                } else { false }
+                if !queued { c.spaces.spaces[i].pending.push(.Ping) }
+                c.probe = true
+                c.loss.on_pto_expired()
+            }
+        }
+    }
+}
+
+pub fn Connection.is_amplification_blocked(c: Connection) -> bool { c.watch.blocked }
+pub fn Connection.is_established(c: Connection) -> bool { c.established && !c.closed && !c.closing }
+pub fn Connection.is_ech_accepted(c: Connection) -> bool { c.ech_accepted }
+pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> { c.alpn.clone() }
+pub fn Connection.observed_client_hello(c: Connection) -> Option<veil.tls.ObservedClientHello> { c.observed.clone() }
+pub fn Connection.peer_transport_params(c: Connection) -> Option<TransportParams> { c.peer_tp.clone() }
+pub fn Connection.peer_max_streams_uni(c: Connection) -> u64 {
+    match c.peer_tp {
+        .Some(tp) => tp.initial_max_streams_uni,
+        .None => DEFAULT_PEER_MAX_STREAMS_UNI,
+    }
+}
+
+pub fn Connection.open_stream(mut c: Connection, bidi: bool) -> u64 fails { Error } {
+    if !c.is_established() { fail Error.InvalidState }
+    c.streams.open(bidi)?
+}
+
+pub fn Connection.stream_send(mut c: Connection, stream_id: u64, data: [u8], fin: bool) fails { Error } {
+    if !c.is_established() { fail Error.InvalidState }
+    c.streams.send(stream_id, data, fin)?
+    let frames = c.streams.take_pending()
+    for f in frames {
+        let at = 0u64
+        while data.len() - at > STREAM_FRAME_CHUNK_LEN {
+            c.spaces.spaces[2].pending.push(frame_part(f, at, at + STREAM_FRAME_CHUNK_LEN)?)
+            at += STREAM_FRAME_CHUNK_LEN
+        }
+        c.spaces.spaces[2].pending.push(frame_part(f, at, data.len())?)
+    }
+}
+
+pub fn Connection.stream_recv(mut c: Connection, stream_id: u64, max_bytes: u64) -> (Vec<u8>, bool) fails { Error } {
+    if !c.is_established() { fail Error.InvalidState }
+    c.streams.read_available(stream_id, max_bytes)?
+}
+
+pub fn Connection.close(mut c: Connection, is_app: bool, error_code: u64, reason: [u8]) fails { Error } {
+    if c.closed || c.closing || error_code > VARINT_MAX { fail Error.InvalidState }
+    let i = c.spaces.highest_tx_space()
+    for j in 0u64..3u64 {
+        c.spaces.spaces[j].pending.clear()
+        let _ = c.acks.build_ranges(space_to_pn(j))
+    }
+    c.spaces.spaces[i].pending.push(.ConnectionClose {
+        is_app: is_app && i == 2u64,
+        error_code: if is_app && i != 2u64 { APPLICATION_ERROR_IN_HANDSHAKE } else { error_code },
+        frame_type: 0u64,
+        reason: reason[0..std.num.min(MAX_CLOSE_REASON_LEN, reason.len())].to_vec(),
+    })
+    c.closing = true
+}
+
+pub fn Connection.wipe(mut c: Connection) {
+    for i in 0u64..3u64 { c.discard_space(i) }
+    c.tls.wipe()
+    c.closed = true
+    c.established = false
+    c.watch.blocked = false
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service RetryTokenPlain {
+    fn issued_ms() -> u64
+    @octet.rest fn orig_dcid() -> [u8]
+}
+
+@derive(octet.Layout)
+priv service SealedRetryToken {
+    fn nonce() -> [u8; 24]
+    @octet.rest fn ciphertext() -> [u8]
+    fn tag() -> [u8; 16]
+}
+
+// Supply a unique nonce for this token key and bind peer_tag to the client address.
+pub fn build_stateless_retry(stek: [u8; 32], nonce24: [u8; 24], peer_tag: [u8], orig_dcid: ConnectionId, client_scid: ConnectionId, new_server_scid: ConnectionId, now_ms: u64) -> Vec<u8> fails { Error } {
+    let body: Vec<u8> = Vec.with_capacity(8u64 + orig_dcid.len.to_u64())
+    let _ = try { RetryTokenPlain.append(mut body, issued_ms: now_ms, orig_dcid: orig_dcid.as_slice())? } catch { _ => fail Error.InvalidState }
+    let n = body.len()
+    let tag = try { signet.aead.xchacha20_poly1305_seal_in_place(stek, nonce24, peer_tag, mut body[0..n])? } catch { _ => fail Error.InvalidState }
+    let token: Vec<u8> = Vec.with_capacity(40u64 + n)
+    let _ = try { SealedRetryToken.append(mut token, nonce: nonce24, ciphertext: body.view_of(), tag: tag.to_bytes())? } catch { _ => fail Error.InvalidState }
+    encode_retry_packet(QUIC_VERSION_1, orig_dcid, client_scid, new_server_scid, token)?
+}
+
+pub fn verify_stateless_retry_token(stek: [u8; 32], peer_tag: [u8], token: [u8], max_age_ms: u64, now_ms: u64) -> ConnectionId fails { Error } {
+    if token.len() < 48u64 || token.len() > 68u64 { fail Error.Transport { kind: .InvalidToken } }
+    let sealed = try { SealedRetryToken.view(token)? } catch { _ => fail Error.Transport { kind: .InvalidToken } }
+    let nonce = [0u8; 24]
+    let _ = std.slice.copy_bytes(mut nonce, sealed.nonce())
+    let tag = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut tag, sealed.tag())
+    let body = sealed.ciphertext().to_vec()
+    let size = body.len()
+    try { signet.aead.xchacha20_poly1305_open_in_place(stek, nonce, peer_tag, mut body[0..size], tag)? } catch { _ => fail Error.Transport { kind: .InvalidToken } }
+    let plain = try { RetryTokenPlain.view(body.view_of())? } catch { _ => fail Error.Transport { kind: .InvalidToken } }
+    let issued = plain.issued_ms()
+    if issued > now_ms || now_ms - issued > max_age_ms { fail Error.Transport { kind: .InvalidToken } }
+    ConnectionId.from_slice(plain.orig_dcid())?
+}

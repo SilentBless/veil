@@ -1,0 +1,358 @@
+namespace tests.browser
+
+priv fn make_response(status: u16, headers: veil.http.Headers) -> veil.http.ResponseHead {
+    veil.http.ResponseHead {
+        status,
+        reason: "",
+        headers: headers.clone(),
+    }
+}
+
+priv fn header_names(h: veil.http.Headers) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(h.items.len())
+    for i in 0u64..h.items.len() {
+        out.push(h.items[i].name.clone())
+    }
+    out
+}
+
+priv fn index_of(names: [str], target: str) -> Option<u64> {
+    for i in 0u64..names.len() {
+        if veil.http.ascii_eq_ignore_case_str(names[i], target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn assert_before(names: [str], first: str, second: str) {
+    let .Some(i) = index_of(names, first) else {
+        assert(false)
+        return
+    }
+    let .Some(j) = index_of(names, second) else {
+        assert(false)
+        return
+    }
+    assert(i < j)
+}
+
+test "per-browser wire header order differs accurately across Chrome, Firefox, and Safari" {
+    let doc = veil.http.Url.parse("https://app.example.org/page")?
+    let target = veil.http.Url.parse("https://api.other.net/submit")?
+    let empty = veil.http.Headers.new()
+
+    // Chrome 157: sec-ch-ua* -> upgrade-insecure-requests -> user-agent -> accept -> origin -> sec-fetch-* -> referer -> accept-encoding -> accept-language -> cookie -> priority
+    let chrome = veil.browser.Context.chrome()
+    let nav_resp = veil.http.Headers.new()
+    nav_resp.append("set-cookie", "trk=1; Secure; SameSite=None; Path=/")?
+    chrome.observe_response(doc, .Navigate, make_response(200u16, nav_resp), 10i64)
+    chrome.observe_response(target, .CrossOriginFetch, make_response(200u16, nav_resp), 10i64)
+
+    let ch_nav = chrome.prepare_request(.Get, doc, .Navigate, .User, empty, .Multiplexed, 11i64)?.headers
+    let ch_nav_names = header_names(ch_nav)
+    assert_before(ch_nav_names.view_of(), "sec-ch-ua", "upgrade-insecure-requests")
+    assert_before(ch_nav_names.view_of(), "upgrade-insecure-requests", "user-agent")
+    assert_before(ch_nav_names.view_of(), "user-agent", "accept")
+    assert_before(ch_nav_names.view_of(), "accept", "sec-fetch-site")
+    assert_before(ch_nav_names.view_of(), "sec-fetch-dest", "referer")
+    assert_before(ch_nav_names.view_of(), "referer", "accept-encoding")
+    assert_before(ch_nav_names.view_of(), "accept-encoding", "accept-language")
+    assert_before(ch_nav_names.view_of(), "accept-language", "cookie")
+    assert_before(ch_nav_names.view_of(), "cookie", "priority")
+
+    let ch_x = chrome.prepare_request(.Post, target, .CrossOriginFetch, .Script, empty, .Multiplexed, 12i64)?.headers
+    let ch_x_names = header_names(ch_x)
+    assert_before(ch_x_names.view_of(), "accept", "origin")
+    assert_before(ch_x_names.view_of(), "origin", "sec-fetch-site")
+
+    // Firefox 162: user-agent -> accept -> accept-language -> accept-encoding -> referer -> origin -> cookie -> upgrade-insecure-requests -> sec-fetch-* -> priority -> te
+    let ff = veil.browser.Context.firefox()
+    ff.observe_response(doc, .Navigate, make_response(200u16, nav_resp), 10i64)
+    let ff_req = ff.prepare_request(.Post, doc, .FormSubmit, .User, empty, .Multiplexed, 11i64)?.headers
+    let ff_names = header_names(ff_req)
+    assert(!ff_req.contains("sec-ch-ua"))
+    assert(ff_req.get("te") == Option.Some("trailers"))
+    assert_before(ff_names.view_of(), "user-agent", "accept")
+    assert_before(ff_names.view_of(), "accept", "accept-language")
+    assert_before(ff_names.view_of(), "accept-language", "accept-encoding")
+    assert_before(ff_names.view_of(), "accept-encoding", "referer")
+    assert_before(ff_names.view_of(), "referer", "origin")
+    assert_before(ff_names.view_of(), "origin", "cookie")
+    assert_before(ff_names.view_of(), "cookie", "upgrade-insecure-requests")
+    assert_before(ff_names.view_of(), "upgrade-insecure-requests", "sec-fetch-dest")
+    assert_before(ff_names.view_of(), "sec-fetch-user", "priority")
+    assert_before(ff_names.view_of(), "priority", "te")
+
+    let ff_fetch = ff.prepare_request(.Get, doc, .SameOriginFetch, .Script, empty, .Multiplexed, 12i64)?.headers
+    assert(ff_fetch.get("priority") == Option.Some("u=4"))
+
+    // Safari 27.3 (wreq-util header_initializer_for_27): sec-fetch-dest -> user-agent -> accept -> referer -> origin -> sec-fetch-site -> sec-fetch-mode -> accept-language -> priority -> accept-encoding -> cookie
+    let sf = veil.browser.Context.safari()
+    sf.observe_response(doc, .Navigate, make_response(200u16, nav_resp), 10i64)
+    let sf_req = sf.prepare_request(.Post, doc, .FormSubmit, .User, empty, .Multiplexed, 11i64)?.headers
+    let sf_names = header_names(sf_req)
+    assert(!sf_req.contains("sec-ch-ua"))
+    assert(sf_req.get("priority") == Option.Some("u=0, i"))
+    assert_before(sf_names.view_of(), "sec-fetch-dest", "user-agent")
+    assert_before(sf_names.view_of(), "user-agent", "accept")
+    assert_before(sf_names.view_of(), "accept", "referer")
+    assert_before(sf_names.view_of(), "referer", "origin")
+    assert_before(sf_names.view_of(), "origin", "sec-fetch-site")
+    assert_before(sf_names.view_of(), "sec-fetch-site", "sec-fetch-mode")
+    assert_before(sf_names.view_of(), "sec-fetch-mode", "accept-language")
+    assert_before(sf_names.view_of(), "accept-language", "priority")
+    assert_before(sf_names.view_of(), "priority", "accept-encoding")
+    assert_before(sf_names.view_of(), "accept-encoding", "cookie")
+}
+
+test "navigation establishes an initiator and transitions Sec-Fetch headers cleanly" {
+    let c = veil.browser.Context.chrome()
+    let doc = veil.http.Url.parse("https://app.example.org/account?id=5#ignored")?
+    let h = veil.http.Headers.new()
+
+    let first = c.prepare_request(.Get, doc, .Navigate, .User, h, .Http1, 0i64)?.headers
+    assert(first.get("Host") == Option.Some("app.example.org"))
+    assert(first.get("connection") == Option.Some("keep-alive"))
+    assert(first.get("Sec-Fetch-Site") == Option.Some("none"))
+    assert(first.get("Sec-Fetch-Mode") == Option.Some("navigate"))
+    assert(first.get("Sec-Fetch-User") == Option.Some("?1"))
+    assert(first.get("Sec-Fetch-Dest") == Option.Some("document"))
+    assert(first.get("Upgrade-Insecure-Requests") == Option.Some("1"))
+    assert(!first.contains("priority"))
+    assert(!first.contains("referer"))
+    assert(!first.contains("origin"))
+
+    let cookies = veil.http.Headers.new()
+    cookies.append("set-cookie", "sid=abc; Secure; Path=/")?
+    cookies.append("set-cookie", "lang=en; Path=/")?
+    c.observe_response(doc, .Navigate, make_response(200u16, cookies), 5i64)
+
+    let script = c.prepare_request(.Get, doc.resolve("/main.js")?, .SubresourceScript, .Script, h, .Multiplexed, 6i64)?.headers
+    assert(script.get("sec-fetch-dest") == Option.Some("script"))
+    assert(script.get("sec-fetch-mode") == Option.Some("no-cors"))
+    assert(!script.contains("sec-fetch-user"))
+    assert(!script.contains("upgrade-insecure-requests"))
+    assert(!script.contains("connection"))
+    assert(!script.contains("host"))
+    assert(script.get("cookie") == Option.Some("sid=abc; lang=en"))
+
+    h.append("Accept", "application/json")?
+    let same = c.prepare_request(.Get, doc, .SameOriginFetch, .Script, h, .Multiplexed, 7i64)?.headers
+    assert(same.get("accept") == Option.Some("application/json"))
+    assert(same.get("sec-fetch-mode") == Option.Some("cors"))
+    assert(same.get("sec-fetch-dest") == Option.Some("empty"))
+    assert(same.get("sec-fetch-site") == Option.Some("same-origin"))
+    assert(same.get("referer") == Option.Some("https://app.example.org/account?id=5"))
+    assert(!same.contains("origin"))
+
+    let other = veil.http.Url.parse("https://other.example.net/script")?
+    let cross = c.prepare_request(.Get, other, .CrossOriginFetch, .Script, h, .Multiplexed, 8i64)?.headers
+    assert(cross.get("sec-fetch-site") == Option.Some("cross-site"))
+    assert(cross.get("origin") == Option.Some("https://app.example.org"))
+    assert(cross.get("referer") == Option.Some("https://app.example.org/"))
+    assert(!cross.contains("cookie"))
+
+    // W3C Fetch Metadata §2: non-trustworthy plain http:// origins must omit Sec-Fetch-*
+    let plain_remote = veil.http.Url.parse("http://insecure.example.net/open")?
+    let plain_hdrs = c.prepare_request(.Get, plain_remote, .Navigate, .User, h, .Http1, 9i64)?.headers
+    assert(!plain_hdrs.contains("Sec-Fetch-Site"))
+    assert(!plain_hdrs.contains("Sec-Fetch-Mode"))
+    assert(!plain_hdrs.contains("Sec-Fetch-Dest"))
+    assert(!plain_hdrs.contains("Sec-Fetch-User"))
+}
+
+test "client hint opt-in is scoped to one secure origin" {
+    let c = veil.browser.Context.chrome()
+    let url = veil.http.Url.parse("https://example.org/a")?
+    let h = veil.http.Headers.new()
+
+    let first = c.prepare_request(.Get, url, .Navigate, .User, h, .Multiplexed, 0i64)?.headers
+    assert(first.contains("sec-ch-ua"))
+    assert(!first.contains("sec-ch-ua-arch"))
+    assert(!first.contains("sec-ch-ua-full-version-list"))
+
+    let opt = veil.http.Headers.new()
+    opt.append("Accept-CH", "Sec-CH-UA-Arch, Sec-CH-UA-Full-Version-List")?
+    c.observe_response(url, .Navigate, make_response(200u16, opt), 1i64)
+
+    let next = c.prepare_request(.Get, url, .SameOriginFetch, .Script, h, .Multiplexed, 2i64)?.headers
+    assert(next.get("sec-ch-ua-arch") == Option.Some("\"arm\""))
+    assert(next.contains("sec-ch-ua-full-version-list"))
+    assert(!next.contains("sec-ch-ua-platform-version"))
+
+    let other = veil.http.Url.parse("https://example.org:8443/")?
+    let outside = c.prepare_request(.Get, other, .CrossOriginFetch, .Script, h, .Multiplexed, 2i64)?.headers
+    assert(!outside.contains("sec-ch-ua-arch"))
+    assert(!outside.contains("sec-ch-ua-full-version-list"))
+
+    for p in [veil.browser.Profile.safari(), veil.browser.Profile.firefox()] {
+        let session = veil.browser.Context.new(p)
+        session.observe_response(url, .Navigate, make_response(200u16, opt), 1i64)
+        let r = session.prepare_request(.Get, url, .Navigate, .User, h, .Multiplexed, 2i64)?.headers
+        assert(!r.contains("sec-ch-ua"))
+        assert(!r.contains("sec-ch-ua-arch"))
+    }
+}
+
+test "referrer policies handle downgrade and last recognized token" {
+    let url = veil.http.Url.parse("https://example.org:8443/private?q=secret#frag")?
+    let target = veil.http.Url.parse("http://example.org/")?
+    let parsed = veil.browser.ReferrerPolicy.parse_header("origin, strict-origin-when-cross-origin, unknown")
+    assert(parsed == Option.Some(veil.browser.ReferrerPolicy.StrictOriginWhenCrossOrigin))
+    assert(veil.browser.compute_referer(.StrictOriginWhenCrossOrigin, url, target) == Option.None)
+    assert(veil.browser.compute_referer(.OriginWhenCrossOrigin, url, target) == Option.Some("https://example.org:8443/"))
+    assert(veil.browser.compute_referer(.UnsafeUrl, url, target) == Option.Some("https://example.org:8443/private?q=secret"))
+}
+
+test "redirect rewrite removes cross-origin credentials and request body headers" {
+    let c = veil.browser.Context.chrome()
+    let from = veil.http.Url.parse("https://a.org/form")?
+    let extra = veil.http.Headers.new()
+    extra.append("Authorization", "Bearer secret")?
+    extra.append("Cookie", "sid=secret")?
+    extra.append("Proxy-Authorization", "Basic secret")?
+    extra.append("content-type", "text/plain")?
+    extra.append("X-Id", "42")?
+
+    let location = veil.http.Headers.new()
+    location.append("location", "https://b.org/ok")?
+    let next = c.plan_redirect(.Post, from, extra, [1u8], make_response(302u16, location))?
+    let .Some((method, url, h, body)) = next else {
+        assert(false)
+        return
+    }
+    assert(method == .Get)
+    assert(url.serialize() == "https://b.org/ok")
+    assert(body.len() == 0u64)
+    assert(h.len() == 1u64)
+    assert(h.get("x-id") == Option.Some("42"))
+
+    location.set("location", "/ok")?
+    let kept = c.plan_redirect(.Post, from, extra, [1u8], make_response(307u16, location))?
+    let .Some((m, u, kept_headers, kept_body)) = kept else {
+        assert(false)
+        return
+    }
+    assert(m == .Post)
+    assert(u.serialize() == "https://a.org/ok")
+    assert(kept_body[0] == 1u8)
+    assert(kept_headers.get("authorization") == Option.Some("Bearer secret"))
+}
+
+test "alternative HTTP3 service expires and clear removes a fresh entry" {
+    let c = veil.browser.Context.safari()
+    let url = veil.http.Url.parse("https://a.org/")?
+    let h = veil.http.Headers.new()
+    h.append("Alt-Svc", "h3=\":8443\"; ma=60")?
+    c.observe_response(url, .Navigate, make_response(200u16, h), 10i64)
+    assert(c.alt_svc_h3_port(url.origin(), 69i64) == Option.Some(8443u16))
+    assert(c.alt_svc_h3_port(url.origin(), 70i64) == Option.None)
+
+    c.observe_response(url, .Navigate, make_response(200u16, h), 71i64)
+    h.set("alt-svc", "clear")?
+    c.observe_response(url, .Navigate, make_response(200u16, h), 72i64)
+    assert(c.alt_svc_h3_port(url.origin(), 73i64) == Option.None)
+}
+
+test "captured headers and protocol observations round-trip through profile JSON" {
+    let nav = veil.http.Headers.new()
+    nav.append("User-Agent", "capture/1")?
+    nav.append("accept", "text/html")?
+    let fetch = veil.http.Headers.new()
+    fetch.append("accept", "application/json")?
+    fetch.append("sec-ch-ua", "captured-brand")?
+
+    let obs = veil.tls.ObservedClientHello {
+        legacy_version: 771u16,
+        sni: .Some("sample.org"),
+        cipher_suites: [4865u16],
+        extensions: [0u16, 10u16, 43u16],
+        supported_groups: [29u16],
+        ec_point_formats: [0u8],
+        signature_algorithms: [1027u16],
+        alpn_protocols: ["h3"],
+        supported_versions: [772u16],
+        cert_compression_ids: Vec.new(),
+        record_size_limit: .None,
+        has_quic_tp: true,
+        saw_grease: false,
+    }
+    let h2 = veil.http.H2ObservedFingerprint {
+        settings: [veil.http.H2Setting { id: 1u16, value: 4096u32 }],
+        conn_window_update: 777u32,
+        priorities: Vec.new(),
+        pseudo_order: [.Method, .Scheme, .Path, .Authority],
+        headers_priority: .Some(veil.http.H2PrioritySpec {
+            exclusive: true,
+            stream_dep: 0u32,
+            weight: 255u8,
+        }),
+    }
+    let h3 = veil.http.H3ObservedFingerprint {
+        settings: [veil.http.H3Setting { id: 99u64, value: 12345u64 }],
+        pseudo_order: [.Scheme, .Method, .Authority, .Path],
+        saw_qpack_encoder_stream: true,
+        saw_qpack_decoder_stream: true,
+    }
+    let tp = veil.quic.TransportParams.chrome(veil.quic.ConnectionId.from_slice([9u8, 8u8])?)
+
+    let ja3 = veil.tls.ja3_raw_string(obs)
+    let ja4 = veil.tls.ja4_string(obs, true)
+    let akamai = h2.akamai_string()
+
+    let p = veil.browser.Profile.from_captured(
+        "probe",
+        .Some(nav),
+        .Some(fetch),
+        .Some(obs),
+        .Some(h2),
+        .Some(h3),
+        .Some(tp),
+    )
+    let loaded = veil.browser.Profile.from_json(p.to_json())?
+
+    assert(loaded.kind == .Custom)
+    assert(loaded.user_agent == "capture/1")
+    assert(loaded.accepts.fetch == "application/json")
+    assert(loaded.hints is .Some(meta) && meta.sec_ch_ua == "captured-brand")
+    assert(loaded.captured.ja3 == Option.Some(ja3))
+    assert(loaded.captured.ja4 == Option.Some(ja4))
+    assert(loaded.captured.akamai_h2 == Option.Some(akamai))
+    assert(loaded.tls.signature_algorithms[0] == 1027u16)
+    assert(loaded.tls.supported_groups[0] == 29u16)
+    assert(loaded.h2.pseudo_order[1] == .Scheme)
+    assert(loaded.h2.conn_window_update == 777u32)
+    assert(loaded.h2.headers_priority is .Some(hp) && hp.exclusive && hp.weight == 255u8)
+    assert(loaded.h3.pseudo_order[0] == .Scheme)
+    assert(loaded.h3.settings[0].value == 12345u64)
+    assert(loaded.quic_tp.initial_scid is .Some(id) && id.as_slice()[0] == 9u8)
+    assert(loaded.quic_tp.grease_quic_bit)
+    assert(loaded.quic_tp.min_ack_delay_us == Option.Some(1000u64))
+    assert(loaded.quic_tp.version_info is .Some(_))
+    assert(loaded.quic_tp.grease_param is .Some(_))
+
+    let all_presets = [
+        veil.browser.Profile.chrome151(),
+        veil.browser.Profile.chrome154(),
+        veil.browser.Profile.chrome157(),
+        veil.browser.Profile.firefox154(),
+        veil.browser.Profile.firefox155(),
+        veil.browser.Profile.firefox162(),
+        veil.browser.Profile.safari26_4(),
+        veil.browser.Profile.safari26(),
+        veil.browser.Profile.safari27_3(),
+    ]
+    for preset in all_presets {
+        let json = preset.to_json()
+        let roundtrip = veil.browser.Profile.from_json(json)?
+        assert(roundtrip.to_json() == json)
+        assert(roundtrip.tls.extension_order.len() == preset.tls.extension_order.len())
+        assert(roundtrip.tls.grease_sigalgs == preset.tls.grease_sigalgs)
+        assert(roundtrip.tls.ech_grease_mode == preset.tls.ech_grease_mode)
+        assert(roundtrip.h2.initial_stream_id == preset.h2.initial_stream_id)
+        assert(roundtrip.h3.grease_uni_stream_type == preset.h3.grease_uni_stream_type)
+        assert(roundtrip.quic_tp.grease_quic_bit == preset.quic_tp.grease_quic_bit)
+        assert(roundtrip.quic_tp.min_ack_delay_us == preset.quic_tp.min_ack_delay_us)
+    }
+}

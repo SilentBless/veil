@@ -1,0 +1,122 @@
+namespace tests.quic
+
+test "rfc9001_appendix_a1_initial_keys_and_packet_roundtrip" {
+    // RFC 9001 Appendix A.1 exact test vector:
+    // client_dst_connection_id = 0x8394c8f03e515708
+    let dcid = signet.encoding.hex_decode_alloc(std.bytes.of_str("8394c8f03e515708").view_of())?
+    let (c_keys, s_keys) = veil.quic.derive_initial_packet_keys(dcid.view_of())?
+
+    let exp_ckey = signet.encoding.hex_decode_alloc(std.bytes.of_str("1f369613dd76d5467730efcbe3b1a22d").view_of())?
+    let exp_civ = signet.encoding.hex_decode_alloc(std.bytes.of_str("fa044b2f42a3fd3b46fb255c").view_of())?
+    let exp_chp = signet.encoding.hex_decode_alloc(std.bytes.of_str("9f50449e04a0e810283a1e9933adedd2").view_of())?
+    for i in 0u64..16u64 {
+        assert(c_keys.key[i] == exp_ckey[i])
+        assert(c_keys.hp[i] == exp_chp[i])
+    }
+    for i in 0u64..12u64 {
+        assert(c_keys.iv[i] == exp_civ[i])
+    }
+
+    let exp_skey = signet.encoding.hex_decode_alloc(std.bytes.of_str("cf3a5331653c364c88f0f379b6067e37").view_of())?
+    let exp_siv = signet.encoding.hex_decode_alloc(std.bytes.of_str("0ac1493ca1905853b0bba03e").view_of())?
+    let exp_shp = signet.encoding.hex_decode_alloc(std.bytes.of_str("c206b8d9b9f0f37644430b490eeaa314").view_of())?
+    for i in 0u64..16u64 {
+        assert(s_keys.key[i] == exp_skey[i])
+        assert(s_keys.hp[i] == exp_shp[i])
+    }
+    for i in 0u64..12u64 {
+        assert(s_keys.iv[i] == exp_siv[i])
+    }
+
+    let wire: Vec<u8> = Vec.new()
+    let hdr_prefix = [0xc0u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x08u8]
+    let payload = std.bytes.of_str("CRYPTO[ClientHello]")
+    veil.quic.seal_quic_packet(c_keys, 2u64, 4u64, hdr_prefix, payload.view_of(), mut wire)?
+
+    let (first_b, pn, plain) = veil.quic.open_quic_packet(c_keys, wire.view_of(), hdr_prefix.len(), .Some(1u64))?
+    assert(first_b == 0xc3u8)
+    assert(pn == 2u64)
+    assert(plain.len() == payload.len())
+    for i in 0u64..payload.len() { assert(plain[i] == payload[i]) }
+
+    let scid = veil.quic.ConnectionId.from_slice(dcid.view_of())?
+    let tp = veil.quic.TransportParams.chrome(scid)
+    let tp_wire = tp.encode()?
+    let tp_parsed = veil.quic.TransportParams.decode(tp_wire.view_of(), false)?
+    assert(tp_parsed.max_idle_timeout_ms == 30000u64)
+    assert(tp_parsed.disable_active_migration)
+    assert(tp_parsed.active_connection_id_limit == 4u64)
+    assert(tp_parsed.grease_quic_bit)
+    assert(tp_parsed.min_ack_delay_us == .Some(1000u64))
+    assert(tp_parsed.initial_scid == Option.Some(scid))
+
+    c_keys.wipe()
+    s_keys.wipe()
+}
+
+test "transport_params_version_info_grease_bit_min_ack_delay_and_seeded_grease" {
+    let scid = veil.quic.ConnectionId.from_slice(b"cid12345")?
+    let seed: [u8; 16] = [0x42u8, 0x07u8, 0x01u8, 0x05u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8]
+    let tp = veil.quic.TransportParams.chrome_seeded(scid, seed)
+    let wire = tp.encode()?
+    let parsed = veil.quic.TransportParams.decode(wire.view_of(), false)?
+
+    // RFC 9368 VersionInfo round-trip
+    let .Some(vi) = parsed.version_info else {
+        assert(false)
+        return
+    }
+    assert(vi.chosen_version == veil.quic.QUIC_VERSION_1)
+    assert(vi.available_versions.len() == 2u64)
+    assert((vi.available_versions[0] & 0x0f0f0f0fu32) == 0x0a0a0a0au32)
+    assert(vi.available_versions[1] == veil.quic.QUIC_VERSION_1)
+
+    // RFC 9287 grease_quic_bit and draft min_ack_delay round-trip
+    assert(parsed.grease_quic_bit)
+    assert(parsed.min_ack_delay_us == .Some(1000u64))
+
+    // Seeded GREASE transport parameter captured once at exact param_order position
+    let .Some((gid, gbytes)) = parsed.grease_param else {
+        assert(false)
+        return
+    }
+    assert(gid >= 31u64 && (gid - 31u64) % 27u64 == 0u64)
+    assert(gbytes.len() >= 1u64 && gbytes.len() <= 16u64)
+    let grease_count = 0u64
+    for i in 0u64..parsed.param_order.len() {
+        if parsed.param_order[i] == gid { grease_count += 1u64 }
+    }
+    assert(grease_count == 1u64)
+
+    // Re-encoding with GREASE ID already in param_order does not duplicate it
+    let wire2 = parsed.encode()?
+    let parsed2 = veil.quic.TransportParams.decode(wire2.view_of(), false)?
+    assert(parsed2.param_order.len() == parsed.param_order.len())
+
+    // Malformed RFC 9368 VersionInfo: zero chosen_version rejected
+    let zero_chosen: Vec<u8> = [0x11u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert((try veil.quic.TransportParams.decode(zero_chosen.view_of(), false)) is .Err(veil.quic.Error.Transport { kind: .TransportParameterError }))
+
+    // Malformed RFC 9368 VersionInfo: zero available_version rejected
+    let zero_avail: Vec<u8> = [0x11u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert((try veil.quic.TransportParams.decode(zero_avail.view_of(), false)) is .Err(veil.quic.Error.Transport { kind: .TransportParameterError }))
+
+    // Malformed RFC 9368 VersionInfo: non-multiple of 4 / too short rejected
+    let short_vi: Vec<u8> = [0x11u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert((try veil.quic.TransportParams.decode(short_vi.view_of(), false)) is .Err(veil.quic.Error.Transport { kind: .TransportParameterError }))
+
+    // Malformed RFC 9287 TP_GREASE_QUIC_BIT: non-empty body rejected
+    let bad_grease_bit: Vec<u8> = Vec.new()
+    let _ = veil.quic.write_varint(veil.quic.TP_GREASE_QUIC_BIT, mut bad_grease_bit)?
+    let _ = veil.quic.write_varint(1u64, mut bad_grease_bit)?
+    bad_grease_bit.push(0x01u8)
+    assert((try veil.quic.TransportParams.decode(bad_grease_bit.view_of(), false)) is .Err(veil.quic.Error.Transport { kind: .TransportParameterError }))
+
+    // Malformed TP_MIN_ACK_DELAY: min_ack_delay_us > max_ack_delay_ms * 1000 rejected (default max_ack_delay = 25ms = 25000us)
+    let bad_min_ack: Vec<u8> = Vec.new()
+    let _ = veil.quic.write_varint(veil.quic.TP_MIN_ACK_DELAY, mut bad_min_ack)?
+    let val_len = veil.quic.varint_len(25001u64)?
+    let _ = veil.quic.write_varint(val_len, mut bad_min_ack)?
+    let _ = veil.quic.write_varint(25001u64, mut bad_min_ack)?
+    assert((try veil.quic.TransportParams.decode(bad_min_ack.view_of(), false)) is .Err(veil.quic.Error.Transport { kind: .TransportParameterError }))
+}

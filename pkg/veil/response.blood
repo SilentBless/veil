@@ -1,0 +1,43 @@
+namespace veil
+
+pub struct Response {
+    pub status: u16
+    pub version: HttpVersion
+    pub headers: veil.http.Headers
+    pub body: Vec<u8>
+    pub final_url: str
+    pub resumed_tls: bool = false
+    pub ech_accepted: bool = false
+}
+
+pub fn Response.is_ok(r: Response) -> bool {
+    r.status >= 200u16 && r.status < 300u16
+}
+
+pub fn Response.is_redirect(r: Response) -> bool {
+    r.status >= 300u16 && r.status < 400u16
+}
+
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    r.headers.get(name)
+}
+
+pub fn Response.headers_all(r: Response, name: str) -> Vec<str> {
+    r.headers.get_all(name)
+}
+
+pub fn Response.text(r: Response) -> str fails { Error } {
+    try {
+        std.bytes.to_str(r.body.view_of())?.clone()
+    } catch {
+        _ => fail Error.io("response body is not valid UTF-8"),
+    }
+}
+
+pub fn Response.json<T: std.Json>(r: Response) -> T fails { Error } {
+    try {
+        std.json.decode_bytes<T>(r.body.view_of())?
+    } catch {
+        _ => fail Error.json("failed to deserialize response JSON"),
+    }
+}

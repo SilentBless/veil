@@ -1,0 +1,190 @@
+namespace veil.http
+
+pub const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+pub const H2_FRAME_HEADER_LEN: u64 = 9u64
+pub const H2_PRIORITY_PAYLOAD_LEN: u64 = 5u64
+pub const H2_RST_STREAM_PAYLOAD_LEN: u64 = 4u64
+pub const H2_PING_PAYLOAD_LEN: u64 = 8u64
+
+pub const H2_FRAME_DATA: u8 = 0u8
+pub const H2_FRAME_HEADERS: u8 = 1u8
+pub const H2_FRAME_PRIORITY: u8 = 2u8
+pub const H2_FRAME_RST_STREAM: u8 = 3u8
+pub const H2_FRAME_SETTINGS: u8 = 4u8
+pub const H2_FRAME_PUSH_PROMISE: u8 = 5u8
+pub const H2_FRAME_PING: u8 = 6u8
+pub const H2_FRAME_GOAWAY: u8 = 7u8
+pub const H2_FRAME_WINDOW_UPDATE: u8 = 8u8
+pub const H2_FRAME_CONTINUATION: u8 = 9u8
+
+pub const H2_FLAG_END_STREAM: u8 = 0x01u8
+pub const H2_FLAG_ACK: u8 = 0x01u8
+pub const H2_FLAG_END_HEADERS: u8 = 0x04u8
+pub const H2_FLAG_PADDED: u8 = 0x08u8
+pub const H2_FLAG_PRIORITY: u8 = 0x20u8
+
+pub const H2_ERR_PROTOCOL_ERROR: u32 = 1u32
+pub const H2_ERR_FRAME_SIZE_ERROR: u32 = 6u32
+pub const H2_ERR_COMPRESSION_ERROR: u32 = 9u32
+pub const H2_ERR_ENHANCE_YOUR_CALM: u32 = 11u32
+
+pub const H2_DEFAULT_HEADER_TABLE_SIZE: u32 = 4096u32
+pub const H2_MAX_ENCODER_TABLE_CAP: u32 = 65536u32
+pub const H2_DEFAULT_WINDOW: i64 = 65535i64
+pub const H2_WINDOW_MAX: i64 = 2147483647i64
+pub const H2_MAX_STREAM_ID: u32 = 2147483647u32
+pub const H2_DEFAULT_MAX_FRAME_SIZE: u32 = 16384u32
+pub const H2_MAX_FRAME_SIZE_UPPER: u32 = 16777215u32
+pub const H2_DEFAULT_MAX_HEADER_LIST_SIZE: u32 = 65536u32
+pub const H2_DEFAULT_LOCAL_MAX_STREAMS: u32 = 100u32
+pub const H2_MAX_CONTINUATIONS: u8 = 8u8
+pub const H2_RAPID_RESET_LIMIT: u32 = 64u32
+pub const H2_MAX_OBSERVED_PRIORITIES: u64 = 256u64
+
+@derive(octet.Layout)
+@octet.be
+pub service H2FrameHeader {
+    fn length() -> octet.U24
+    fn kind() -> u8
+    fn flags() -> u8
+    @octet.bits(width: 1) fn reserved() -> u8
+    @octet.bits(width: 31) fn stream_id() -> u32
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service H2Frame {
+    @octet.length_of(payload) fn length() -> octet.U24
+    fn kind() -> u8
+    fn flags() -> u8
+    @octet.bits(width: 1) fn reserved() -> u8
+    @octet.bits(width: 31) fn stream_id() -> u32
+    fn payload() -> [u8]
+}
+
+@derive(octet.Embedded)
+@octet.be
+pub service H2SettingWire {
+    fn id() -> u16
+    fn value() -> u32
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service H2SettingsPayload {
+    @octet.rest
+    fn entries() -> [H2SettingWire.View]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service H2PriorityBlock {
+    @octet.bits(width: 1) fn exclusive() -> u8
+    @octet.bits(width: 31) fn stream_dep() -> u32
+    fn weight() -> u8
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service H2WindowUpdatePayload {
+    @octet.bits(width: 1) fn reserved() -> u8
+    @octet.bits(width: 31) fn increment() -> u32
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service H2GoAwayHeader {
+    @octet.bits(width: 1) fn reserved() -> u8
+    @octet.bits(width: 31) fn last_stream_id() -> u32
+    fn error_code() -> u32
+}
+
+priv fn h2_frame(mut out: Vec<u8>, typ: u8, flags: u8, id: u32, b: [u8]) -> () fails { Error } {
+    let _ = try {
+        H2Frame.append(mut out, kind: typ, flags: flags, reserved: 0u8, stream_id: id, payload: b)?
+    } catch {
+        _ => fail Error.FrameSizeError,
+    }
+}
+
+priv fn h2_window(mut out: Vec<u8>, id: u32, n: u32) -> () fails { Error } {
+    let b = [0u8; 4]
+    let _ = try {
+        H2WindowUpdatePayload.encode(mut b, reserved: 0u8, increment: n)?
+    } catch {
+        _ => fail Error.ProtocolError,
+    }
+    h2_frame(mut out, H2_FRAME_WINDOW_UPDATE, 0u8, id, b)?
+}
+
+priv fn h2_lookup(settings: [H2Setting], id: u16, fallback: u32) -> u32 {
+    let n = fallback
+    for i in 0u64..settings.len() {
+        if settings[i].id == id {
+            n = settings[i].value
+        }
+    }
+    n
+}
+
+priv fn h2_start(client: bool, spec: H2FingerprintSpec, mut tx: Vec<u8>) -> () fails { Error } {
+    if client {
+        h1_put(mut tx, H2_PREFACE)
+    }
+    let entries: Vec<H2SettingWire.Fields> = Vec.with_capacity(spec.settings.len())
+    for i in 0u64..spec.settings.len() {
+        let s = spec.settings[i]
+        entries.push(H2SettingWire.Fields { id: s.id, value: s.value })
+    }
+    let b: Vec<u8> = Vec.new()
+    let _ = try {
+        H2SettingsPayload.append(mut b, entries: entries.view_of())?
+    } catch {
+        _ => fail Error.ProtocolError,
+    }
+    h2_frame(mut tx, H2_FRAME_SETTINGS, 0u8, 0u32, b.view_of())?
+    if spec.conn_window_update > 0u32 {
+        h2_window(mut tx, 0u32, spec.conn_window_update)?
+    }
+    for i in 0u64..spec.priorities.len() {
+        let (id, p) = spec.priorities[i]
+        let pri = [0u8; 5]
+        let _ = try {
+            H2PriorityBlock.encode(
+                mut pri,
+                exclusive: if p.exclusive { 1u8 } else { 0u8 },
+                stream_dep: p.stream_dep,
+                weight: p.weight,
+            )?
+        } catch {
+            _ => fail Error.ProtocolError,
+        }
+        h2_frame(mut tx, H2_FRAME_PRIORITY, 0u8, id, pri)?
+    }
+}
+
+priv fn h2_priority(b: [u8], at: u64, id: u32) -> H2PrioritySpec fails { Error } {
+    let (v, _) = try {
+        H2PriorityBlock.read(b[at..b.len()])?
+    } catch {
+        _ => fail Error.FrameSizeError,
+    }
+    if v.stream_dep() == id {
+        fail Error.ProtocolError
+    }
+    H2PrioritySpec {
+        exclusive: v.exclusive() != 0u8,
+        stream_dep: v.stream_dep(),
+        weight: v.weight(),
+    }
+}
+
+priv fn h2_payload(b: [u8], flags: u8) -> [u8] from { b } fails { Error } {
+    if (flags & H2_FLAG_PADDED) == 0u8 {
+        return b
+    }
+    if b.len() == 0u64 || b[0].to_u64() >= b.len() {
+        fail Error.ProtocolError
+    }
+    b[1..(b.len() - b[0].to_u64())]
+}

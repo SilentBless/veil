@@ -1,0 +1,370 @@
+namespace tests.tls
+
+priv fn contains_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        if haystack[i..(i + needle.len())].eq(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_first_client_hello_from_records(wire: [u8]) -> (veil.tls.ClientHelloMsg, u64) fails { veil.tls.Error } {
+    let at = 0u64
+    while at < wire.len() {
+        let frame = veil.tls.parse_outer_record(wire[at..wire.len()], false)?
+        if frame.content_type == veil.tls.CONTENT_HANDSHAKE {
+            let payload = wire[(at + frame.payload_offset)..(at + frame.consumed)]
+            let hs = veil.tls.parse_handshake_frame(payload)?
+            assert hs.msg_type == veil.tls.HS_CLIENT_HELLO
+            let body = payload[hs.body_offset..(hs.body_offset + hs.body_len)]
+            return (veil.tls.decode_client_hello(body)?, hs.total_len)
+        }
+        at += frame.consumed
+    }
+    fail veil.tls.Error.InvalidState
+}
+
+priv fn append_bytes(mut into: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        into.push(b)
+    }
+}
+
+priv fn der_wrap(tag: u8, body: [u8]) -> Vec<u8> {
+    let d = signet.encoding.DerBuf.new()
+    d.write_tlv(tag, body)
+    d.into_bytes()
+}
+
+priv fn append_two_digits(mut b: Vec<u8>, n: u32) {
+    b.push(48u8 + (n / 10u32).to_u8())
+    b.push(48u8 + (n % 10u32).to_u8())
+}
+
+priv fn der_utc_time(epoch: i64) -> Vec<u8> {
+    let days = epoch / 86400i64
+    let secs = epoch % 86400i64
+    let date = std.time.civil_from_days(days)
+    let year = date.year.to_u32()
+    let b: Vec<u8> = Vec.with_capacity(15u64)
+    append_two_digits(mut b, year % 100u32)
+    append_two_digits(mut b, date.month.to_u32())
+    append_two_digits(mut b, date.day.to_u32())
+    append_two_digits(mut b, (secs / 3600i64).to_u32())
+    append_two_digits(mut b, ((secs / 60i64) % 60i64).to_u32())
+    append_two_digits(mut b, (secs % 60i64).to_u32())
+    b.push(90u8)
+    der_wrap(23u8, b)
+}
+
+priv fn build_ocsp_staple(single_status_tag: u8, single_status_body: [u8]) -> Vec<u8> {
+    let cert_id = der_wrap(
+        48u8,
+        b"\x30\x05\x06\x01\x00\x05\x00\x04\x01\x00\x04\x01\x00\x02\x01\x01",
+    )
+    let single_body = cert_id
+    append_bytes(mut single_body, der_wrap(single_status_tag, single_status_body))
+    append_bytes(mut single_body, der_utc_time(1740000000i64))
+    let responses = der_wrap(48u8, der_wrap(48u8, single_body))
+
+    let tbs_body = der_wrap(0xa2u8, der_wrap(4u8, [1u8; 20]))
+    append_bytes(mut tbs_body, der_utc_time(1745000000i64))
+    append_bytes(mut tbs_body, responses)
+
+    let basic_body = der_wrap(48u8, tbs_body)
+    append_bytes(mut basic_body, der_wrap(48u8, b"\x06\x03\x2b\x65\x70"))
+    let sig_bits = signet.encoding.DerBuf.new()
+    sig_bits.write_bit_string_bytes([0xabu8; 64])
+    append_bytes(mut basic_body, sig_bits.into_bytes())
+    let basic_der = der_wrap(48u8, basic_body)
+
+    let resp_bytes = signet.encoding.DerBuf.new()
+    resp_bytes.write_oid(b"\x2b\x06\x01\x05\x05\x07\x30\x01\x01")
+    resp_bytes.write_octet_string(basic_der)
+
+    let outer = der_wrap(0x0au8, [0u8])
+    append_bytes(mut outer, der_wrap(0xa0u8, der_wrap(48u8, resp_bytes.into_bytes())))
+    der_wrap(48u8, outer)
+}
+
+priv fn build_valid_sct_list() -> Vec<u8> {
+    let list = [0u8; 52]
+    list[1] = 50u8
+    list[3] = 48u8
+    list[5] = 0x5au8
+    list[44] = 0x77u8
+    list[47] = 4u8
+    list[48] = 3u8
+    list[50] = 1u8
+    list[51] = 9u8
+    list.to_vec()
+}
+
+test "RFC 9849 HPKE ECH 1-RTT handshake hides inner SNI and compresses PQ key share" {
+    let public_name = "cloudflare-ech.com"
+    let secret_name = "secret.internal.example"
+    let ech_key = veil.tls.EchServerKey.default_x25519([0x41u8; 32], 7u8, public_name)?
+    let ech_list = veil.tls.encode_ech_config_list([ech_key.config.clone()])?
+
+    let (leaf_der, leaf_key) = self_signed_p256_cert(secret_name, 13u8)?
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(leaf_der)?
+
+    let client_cfg = veil.tls.ClientConfig {
+        spec: veil.tls.ClientHelloSpec.chrome157(),
+        server_name: .Some(secret_name.clone()),
+        alpn_override: .None,
+        roots: roots,
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_config_list: .Some(ech_list),
+        require_ech: true,
+    }
+    let server_cfg = veil.tls.ServerConfig {
+        cert_chain: [leaf_der].to_vec(),
+        signing_key: leaf_key,
+        alpn_protocols: ["h2"].to_vec(),
+        supported_groups: [veil.tls.NamedGroup.X25519MlKem768].to_vec(),
+        cert_compression: .Some(.Brotli),
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .Some([55u8; 32]),
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_keys: [ech_key].to_vec(),
+    }
+
+    let c = veil.tls.ClientConnection.connect(
+        client_cfg,
+        veil.tls.ClientRandomMaterial.from_seed([0x11u8; 32]),
+    )?
+    let s = veil.tls.ServerConnection.accept(
+        server_cfg,
+        veil.tls.ServerRandomMaterial.from_seed([0x22u8; 32]),
+    )
+
+    let outer_wire = c.take_network_tx()
+    assert !contains_subslice(outer_wire.view_of(), std.bytes.of_str(secret_name).view_of())
+
+    let (outer_ch, outer_ch_len) = decode_first_client_hello_from_records(outer_wire.view_of())?
+    let outer_sni = veil.tls.decode_server_name(
+        find_ext(outer_ch.extensions, veil.tls.EXT_SERVER_NAME)?,
+    )?
+    assert outer_sni == public_name
+    // Outer + inner compressed key share stays well under 2.2 KiB (vs >3 KiB without outer_extensions compression).
+    assert outer_ch_len < 2200u64
+
+    s.feed_network(outer_wire)?
+    for _ in 0u64..3u64 {
+        deliver_to_client(mut c, mut s)?
+        deliver_to_server(mut c, mut s)?
+    }
+
+    assert c.is_handshake_complete()
+    assert s.is_handshake_complete()
+    assert c.is_ech_accepted()
+    assert s.is_ech_accepted()
+
+    let ping = std.bytes.of_str("encrypted inner client hello payload")
+    c.write_app_data(ping)?
+    deliver_to_server(mut c, mut s)?
+    assert s.take_app_data().view_of().eq(ping)
+
+    let pong = std.bytes.of_str("ech server reply")
+    s.write_app_data(pong)?
+    deliver_to_client(mut c, mut s)?
+    assert c.take_app_data().view_of().eq(pong)
+}
+
+test "RFC 9849 HPKE ECH with HelloRetryRequest clears enc on second outer ClientHello" {
+    let public_name = "cloudflare-ech.com"
+    let secret_name = "hrr.internal.example"
+    let ech_key = veil.tls.EchServerKey.default_x25519([0x42u8; 32], 9u8, public_name)?
+    let ech_list = veil.tls.encode_ech_config_list([ech_key.config.clone()])?
+
+    let (leaf_der, leaf_key) = self_signed_p256_cert(secret_name, 14u8)?
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(leaf_der)?
+
+    let spec = veil.tls.ClientHelloSpec.safari26_4()
+    spec.key_share_groups = [veil.tls.NamedGroup.X25519].to_vec()
+
+    let client_cfg = veil.tls.ClientConfig {
+        spec: spec,
+        server_name: .Some(secret_name),
+        alpn_override: .None,
+        roots: roots,
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_config_list: .Some(ech_list),
+        require_ech: true,
+    }
+    let server_cfg = veil.tls.ServerConfig {
+        cert_chain: [leaf_der].to_vec(),
+        signing_key: leaf_key,
+        alpn_protocols: ["h2"].to_vec(),
+        supported_groups: [veil.tls.NamedGroup.Secp256r1].to_vec(),
+        cert_compression: .Some(.Zlib),
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .Some([56u8; 32]),
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_keys: [ech_key].to_vec(),
+    }
+
+    let c = veil.tls.ClientConnection.connect(
+        client_cfg,
+        veil.tls.ClientRandomMaterial.from_seed([0x31u8; 32]),
+    )?
+    let s = veil.tls.ServerConnection.accept(
+        server_cfg,
+        veil.tls.ServerRandomMaterial.from_seed([0x32u8; 32]),
+    )
+
+    let first_wire = c.take_network_tx()
+    let (first_ch, _) = decode_first_client_hello_from_records(first_wire.view_of())?
+    let first_ech = veil.tls.decode_outer_ech(
+        find_ext(first_ch.extensions, veil.tls.EXT_ECH)?,
+    )?
+    assert first_ech.enc.len() == 32u64
+
+    s.feed_network(first_wire)?
+    let hrr_wire = s.take_network_tx()
+    let hrr_frame = veil.tls.parse_outer_record(hrr_wire.view_of(), false)?
+    assert hrr_frame.content_type == veil.tls.CONTENT_HANDSHAKE
+    assert veil.tls.decode_server_hello(hrr_wire[9..hrr_frame.consumed])?.is_hello_retry_request()
+    c.feed_network(hrr_wire)?
+
+    let second_wire = c.take_network_tx()
+    let (second_ch, _) = decode_first_client_hello_from_records(second_wire.view_of())?
+    let second_ech = veil.tls.decode_outer_ech(
+        find_ext(second_ch.extensions, veil.tls.EXT_ECH)?,
+    )?
+    assert second_ech.enc.len() == 0u64
+
+    s.feed_network(second_wire)?
+    deliver_to_client(mut c, mut s)?
+    deliver_to_server(mut c, mut s)?
+
+    assert c.is_handshake_complete()
+    assert s.is_handshake_complete()
+    assert c.is_ech_accepted()
+    assert s.is_ech_accepted()
+}
+
+test "RFC 9849 ECH rejection returns authenticated retry_configs and recovers on retry" {
+    let public_name = "public-front.example"
+    let secret_name = "secret.internal.example"
+
+    let stale_key = veil.tls.EchServerKey.default_x25519([0x51u8; 32], 11u8, public_name)?
+    let stale_list = veil.tls.encode_ech_config_list([stale_key.config.clone()])?
+    let fresh_key = veil.tls.EchServerKey.default_x25519([0x52u8; 32], 22u8, public_name)?
+
+    let (public_der, public_signing) = self_signed_p256_cert(public_name, 15u8)?
+    let (secret_der, secret_signing) = self_signed_p256_cert(secret_name, 16u8)?
+    let roots = veil.pki.TrustStore.new()
+    roots.add_der(public_der)?
+    roots.add_der(secret_der)?
+
+    let client_cfg = veil.tls.ClientConfig {
+        spec: veil.tls.ClientHelloSpec.chrome157(),
+        server_name: .Some(secret_name),
+        alpn_override: .None,
+        roots: roots.clone(),
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_config_list: .Some(stale_list),
+        require_ech: true,
+    }
+    let server_cfg = veil.tls.ServerConfig {
+        cert_chain: [public_der].to_vec(),
+        signing_key: public_signing,
+        alpn_protocols: ["h2"].to_vec(),
+        supported_groups: [veil.tls.NamedGroup.X25519MlKem768].to_vec(),
+        cert_compression: .Some(.Brotli),
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .Some([57u8; 32]),
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+        ech_keys: [fresh_key.clone()].to_vec(),
+    }
+
+    let c1 = veil.tls.ClientConnection.connect(
+        client_cfg,
+        veil.tls.ClientRandomMaterial.from_seed([0x61u8; 32]),
+    )?
+    let s1 = veil.tls.ServerConnection.accept(
+        server_cfg,
+        veil.tls.ServerRandomMaterial.from_seed([0x62u8; 32]),
+    )
+    deliver_to_server(mut c1, mut s1)?
+    let reject_res = try c1.feed_network(s1.take_network_tx())
+    assert reject_res is .Err(veil.tls.Error.EchRejected)
+
+    let .Some(retry_wire) = c1.ech_retry_configs() else {
+        fail veil.tls.Error.InvalidState
+    }
+    let parsed_retry = veil.tls.decode_ech_config_list(retry_wire.view_of())?
+    assert parsed_retry.len() == 1u64
+    assert parsed_retry[0].config_id == 22u8
+
+    client_cfg.ech_config_list = .Some(retry_wire)
+    server_cfg.cert_chain = [secret_der].to_vec()
+    server_cfg.signing_key = secret_signing
+
+    let (c2, s2) = connected_pair(client_cfg, server_cfg, 0x63u8)?
+    assert c2.is_ech_accepted()
+    assert s2.is_ech_accepted()
+}
+
+test "ALPS 0x44cd, Zstd cert compression, and stapled OCSP + SCT verify end-to-end" {
+    let spec = veil.tls.ClientHelloSpec.chrome157()
+    spec.cert_compression_ids = [veil.pki.CertCompressionAlg.Zstd.id()].to_vec()
+    assert spec.alps_use_new_codepoint
+
+    let (cfg, srv) = engine_configs(spec, .X25519MlKem768, .Zstd)?
+    cfg.verify_opts.require_sct = true
+    srv.alps_settings = .Some(b"h2-alps-settings".to_vec())
+    srv.ocsp_staple = .Some(build_ocsp_staple(0x80u8, []))
+    srv.sct_staple = .Some(build_valid_sct_list())
+
+    let (c, s) = connected_pair(cfg, srv, 0x71u8)?
+    assert c.is_handshake_complete()
+    assert s.is_handshake_complete()
+    let .Some(peer_alps) = c.peer_alps_settings() else {
+        fail veil.tls.Error.InvalidState
+    }
+    assert peer_alps.view_of().eq(b"h2-alps-settings")
+    let .Some(ocsp) = c.peer_ocsp() else {
+        fail veil.tls.Error.InvalidState
+    }
+    assert ocsp.status == .Good
+    assert c.peer_scts().len() == 1u64
+
+    // Revoked stapled OCSP response must fail closed with CertificateRevoked alert.
+    srv.ocsp_staple = .Some(build_ocsp_staple(0xa1u8, der_utc_time(1740000000i64)))
+    let revoked = try connected_pair(cfg, srv, 0x72u8)
+    assert revoked is .Err(veil.tls.Error.ProtocolAlert { alert: .CertificateRevoked })
+}

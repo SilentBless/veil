@@ -1,0 +1,321 @@
+namespace veil.quic
+
+pub const HEADER_FORM_LONG: u8 = 0x80u8
+pub const HEADER_FIXED_BIT: u8 = 0x40u8
+pub const LONG_TYPE_INITIAL: u8 = 0u8
+pub const LONG_TYPE_ZERO_RTT: u8 = 1u8
+pub const LONG_TYPE_HANDSHAKE: u8 = 2u8
+pub const LONG_TYPE_RETRY: u8 = 3u8
+
+pub const INITIAL_FIRST_BYTE: u8 = 0xc0u8
+pub const HANDSHAKE_FIRST_BYTE: u8 = 0xe0u8
+pub const RETRY_FIRST_BYTE: u8 = 0xf0u8
+pub const SHORT_FIRST_BYTE: u8 = 0x40u8
+pub const SHORT_KEY_PHASE_BIT: u8 = 0x04u8
+
+pub const QUIC_AEAD_TAG_LEN: u64 = 16u64
+pub const MIN_PROTECTED_PAYLOAD_LEN: u64 = 20u64
+pub const MAX_UDP_PAYLOAD_SIZE: u64 = 65527u64
+pub const MIN_INITIAL_DATAGRAM_BYTES: u64 = 1200u64
+
+@derive(Copy, Eq)
+pub enum PacketKind {
+    Initial
+    ZeroRtt
+    Handshake
+    Retry
+    VersionNegotiation
+    ShortOneRtt
+}
+
+pub struct ParsedHeader {
+    pub kind: PacketKind
+    pub version: u32
+    pub dcid: ConnectionId
+    pub scid: ConnectionId
+    pub token: Vec<u8>
+    pub pn_offset: u64
+    pub packet_total_len: u64
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service LongHeaderPrefixWire {
+    fn first_byte() -> u8
+    fn version() -> u32
+    @octet.length_of(dcid, limit: 20) fn dcid_len() -> u8
+    fn dcid() -> [u8]
+    @octet.length_of(scid, limit: 20) fn scid_len() -> u8
+    fn scid() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service RetryTailWire {
+    @octet.rest(min: 1) fn token() -> [u8]
+    fn tag() -> [u8; 16]
+}
+
+priv fn packet_cid(src: [u8], mut at: u64, n: u64) -> ConnectionId fails { Error } {
+    if n > src.len() - at {
+        fail Error.NeedMore
+    }
+    let cid = ConnectionId.from_slice(src[at..(at + n)])?
+    at += n
+    cid
+}
+
+pub fn inspect_packet_header(datagram: [u8], local_short_dcid_len: u64) -> ParsedHeader fails { Error } {
+    inspect_packet_header_with_grease(datagram, local_short_dcid_len, false)?
+}
+
+/// Inspects a QUIC packet header, optionally accepting RFC 9287 cleared Fixed Bits (`0x40`) when `grease_quic_bit` was advertised.
+pub fn inspect_packet_header_with_grease(
+    datagram: [u8],
+    local_short_dcid_len: u64,
+    allow_greased_fixed_bit: bool,
+) -> ParsedHeader fails { Error } {
+    if datagram.len() == 0u64 {
+        fail Error.NeedMore
+    }
+    let first = datagram[0]
+    let h = ParsedHeader {
+        kind: .ShortOneRtt,
+        version: 0u32,
+        dcid: ConnectionId.empty(),
+        scid: ConnectionId.empty(),
+        token: Vec.new(),
+        pn_offset: 0u64,
+        packet_total_len: datagram.len(),
+    }
+    if (first & HEADER_FORM_LONG) == 0u8 {
+        if !allow_greased_fixed_bit && (first & HEADER_FIXED_BIT) == 0u8 {
+            fail Error.Transport { kind: .ProtocolViolation }
+        }
+        let at = 1u64
+        h.dcid = packet_cid(datagram, mut at, local_short_dcid_len)?
+        if datagram.len() - at < MIN_PROTECTED_PAYLOAD_LEN {
+            fail Error.NeedMore
+        }
+        h.pn_offset = at
+        return h
+    }
+
+    let at = 0u64
+    let prefix = try { LongHeaderPrefixWire.read_at(datagram, mut at)? } catch {
+        octet.Error.NeedMore { .. } => fail Error.NeedMore,
+        _ => fail Error.Transport { kind: .ProtocolViolation },
+    }
+    h.version = prefix.version()
+    h.dcid = ConnectionId.from_slice(prefix.dcid())?
+    h.scid = ConnectionId.from_slice(prefix.scid())?
+
+    if h.version == 0u32 {
+        if at == datagram.len() || (datagram.len() - at) % 4u64 != 0u64 {
+            fail Error.Transport { kind: .ProtocolViolation }
+        }
+        h.kind = .VersionNegotiation
+        return h
+    }
+    if h.version != QUIC_VERSION_1 || (!allow_greased_fixed_bit && (first & HEADER_FIXED_BIT) == 0u8) {
+        fail Error.Transport { kind: .ProtocolViolation }
+    }
+    let ty = (first >> 4) & 3u8
+    if ty == LONG_TYPE_RETRY {
+        let (retry, _) = try { RetryTailWire.read(datagram[at..])? } catch {
+            _ => fail Error.NeedMore,
+        }
+        h.kind = .Retry
+        h.token = retry.token().to_vec()
+        return h
+    }
+    h.kind = if ty == LONG_TYPE_INITIAL {
+        .Initial
+    } else if ty == LONG_TYPE_ZERO_RTT {
+        .ZeroRtt
+    } else {
+        .Handshake
+    }
+    if ty == LONG_TYPE_INITIAL {
+        let (n, start) = read_varint(datagram, at)?
+        if n > datagram.len() - start {
+            fail Error.NeedMore
+        }
+        at = start + n
+        h.token = datagram[start..at].to_vec()
+    }
+    let (length, pn_offset) = read_varint(datagram, at)?
+    if length < MIN_PROTECTED_PAYLOAD_LEN || length > datagram.len() - pn_offset {
+        fail Error.NeedMore
+    }
+    h.pn_offset = pn_offset
+    h.packet_total_len = pn_offset + length
+    h
+}
+
+pub fn split_coalesced_packets(datagram: [u8], local_short_dcid_len: u64) -> Vec<(u64, u64)> fails { Error } {
+    let packets: Vec<(u64, u64)> = Vec.new()
+    let at = 0u64
+    loop {
+        if at == datagram.len() {
+            break
+        }
+        let h = inspect_packet_header(datagram[at..], local_short_dcid_len)?
+        let end = at + h.packet_total_len
+        packets.push((at, end))
+        at = end
+    }
+    packets
+}
+
+priv fn long_prefix(first: u8, version: u32, dcid: ConnectionId, scid: ConnectionId) -> Vec<u8> fails { Error } {
+    if version != QUIC_VERSION_1 || dcid.len.to_u64() > MAX_CID_LEN || scid.len.to_u64() > MAX_CID_LEN {
+        fail Error.InvalidState
+    }
+    let hdr: Vec<u8> = Vec.with_capacity(7u64 + dcid.len.to_u64() + scid.len.to_u64())
+    let _ = try {
+        LongHeaderPrefixWire.append(
+            mut hdr,
+            first_byte: first,
+            version: version,
+            dcid: dcid.as_slice(),
+            scid: scid.as_slice(),
+        )?
+    } catch {
+        _ => fail Error.InvalidState,
+    }
+    hdr
+}
+
+priv fn seal_long(
+    pk: PacketKeys,
+    mut hdr: Vec<u8>,
+    pn: u64,
+    largest_acked: Option<u64>,
+    frames: [u8],
+    target: u64,
+    mut out: Vec<u8>,
+) -> () fails { Error } {
+    if pn > VARINT_MAX || target > MAX_UDP_PAYLOAD_SIZE {
+        fail Error.InvalidState
+    }
+    let n = packet_number_wire_len(pn, largest_acked)
+    let length = n + frames.len() + QUIC_AEAD_TAG_LEN
+    if length < MIN_PROTECTED_PAYLOAD_LEN {
+        length = MIN_PROTECTED_PAYLOAD_LEN
+    }
+    let width = varint_len(length)?
+    let prefix = out.len() + hdr.len()
+    if target > prefix + width + length {
+        let room = target - prefix
+        width = varint_len(room - width)?
+        length = std.num.max(length, room - width)
+    }
+    // A non-minimal Length is legal and avoids overshooting at a varint boundary.
+    let flag = if width == 1u64 {
+        0u8
+    } else if width == 2u64 {
+        64u8
+    } else if width == 4u64 {
+        128u8
+    } else {
+        192u8
+    }
+    for i in 0u64..width {
+        let byte = ((length >> ((width - i - 1u64) * 8u64)) & 255u64).to_u8()
+        hdr.push(if i == 0u64 { byte | flag } else { byte })
+    }
+    if length <= n + frames.len() + QUIC_AEAD_TAG_LEN || length == MIN_PROTECTED_PAYLOAD_LEN {
+        seal_quic_packet(pk, pn, n, hdr.view_of(), frames, mut out)?
+    } else {
+        let plain = frames.to_vec()
+        for _ in plain.len()..(length - n - QUIC_AEAD_TAG_LEN) {
+            plain.push(0u8)
+        }
+        seal_quic_packet(pk, pn, n, hdr.view_of(), plain.view_of(), mut out)?
+    }
+}
+
+pub fn encode_initial_packet(
+    pk: PacketKeys,
+    version: u32,
+    dcid: ConnectionId,
+    scid: ConnectionId,
+    token: [u8],
+    pn: u64,
+    largest_acked: Option<u64>,
+    frames_payload: [u8],
+    pad_datagram_to: u64,
+    mut out: Vec<u8>,
+) -> () fails { Error } {
+    let hdr = long_prefix(INITIAL_FIRST_BYTE, version, dcid, scid)?
+    let _ = write_varint(token.len(), mut hdr)?
+    hdr.push_bytes(token)
+    seal_long(pk, mut hdr, pn, largest_acked, frames_payload, pad_datagram_to, mut out)?
+}
+
+pub fn encode_handshake_packet(
+    pk: PacketKeys,
+    version: u32,
+    dcid: ConnectionId,
+    scid: ConnectionId,
+    pn: u64,
+    largest_acked: Option<u64>,
+    frames_payload: [u8],
+    mut out: Vec<u8>,
+) -> () fails { Error } {
+    let hdr = long_prefix(HANDSHAKE_FIRST_BYTE, version, dcid, scid)?
+    seal_long(pk, mut hdr, pn, largest_acked, frames_payload, 0u64, mut out)?
+}
+
+pub fn encode_short_packet(
+    pk: PacketKeys,
+    key_phase: bool,
+    dcid: ConnectionId,
+    pn: u64,
+    largest_acked: Option<u64>,
+    frames_payload: [u8],
+    mut out: Vec<u8>,
+) -> () fails { Error } {
+    if pn > VARINT_MAX || dcid.len.to_u64() > MAX_CID_LEN {
+        fail Error.InvalidState
+    }
+    let hdr: Vec<u8> = Vec.with_capacity(1u64 + dcid.len.to_u64())
+    hdr.push(if key_phase { SHORT_FIRST_BYTE | SHORT_KEY_PHASE_BIT } else { SHORT_FIRST_BYTE })
+    hdr.push_bytes(dcid.as_slice())
+    seal_quic_packet(pk, pn, packet_number_wire_len(pn, largest_acked), hdr.view_of(), frames_payload, mut out)?
+}
+
+pub fn encode_retry_packet(
+    version: u32,
+    orig_dcid: ConnectionId,
+    dcid: ConnectionId,
+    scid: ConnectionId,
+    retry_token: [u8],
+) -> Vec<u8> fails { Error } {
+    if retry_token.len() == 0u64 || orig_dcid.len.to_u64() > MAX_CID_LEN {
+        fail Error.InvalidState
+    }
+    let pkt = long_prefix(RETRY_FIRST_BYTE, version, dcid, scid)?
+    pkt.push_bytes(retry_token)
+    let tag = compute_retry_integrity_tag(orig_dcid, pkt.view_of())?
+    pkt.push_bytes(tag)
+    pkt
+}
+
+pub fn verify_retry_packet(orig_dcid: ConnectionId, pkt: [u8]) -> (ConnectionId, Vec<u8>) fails { Error } {
+    let h = inspect_packet_header(pkt, 0u64)?
+    if h.kind != .Retry || orig_dcid.len.to_u64() > MAX_CID_LEN {
+        fail Error.InvalidState
+    }
+    let end = pkt.len() - 16u64
+    let expected = compute_retry_integrity_tag(orig_dcid, pkt[0..end])?
+    let tag = [0u8; 16]
+    for i in 0u64..16u64 {
+        tag[i] = pkt[end + i]
+    }
+    if !signet.ct.eq16(expected, tag) {
+        fail Error.PacketDecryptFailed
+    }
+    (h.scid, move h.token)
+}

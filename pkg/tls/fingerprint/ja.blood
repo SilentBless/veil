@@ -1,0 +1,371 @@
+namespace veil.tls
+
+pub struct ObservedClientHello {
+    pub legacy_version: u16
+    pub sni: Option<str>
+    pub cipher_suites: Vec<u16>
+    pub extensions: Vec<u16>
+    pub supported_groups: Vec<u16>
+    pub ec_point_formats: Vec<u8>
+    pub signature_algorithms: Vec<u16>
+    pub alpn_protocols: Vec<str>
+    pub supported_versions: Vec<u16>
+    pub cert_compression_ids: Vec<u16>
+    pub record_size_limit: Option<u16>
+    pub has_quic_tp: bool
+    pub saw_grease: bool
+    pub signature_algorithms_cert: Vec<u16> = Vec.new()
+    pub key_share_groups: Vec<NamedGroup> = Vec.new()
+    pub delegated_credential_schemes: Vec<u16> = Vec.new()
+    pub alps_protocols: Vec<str> = Vec.new()
+    pub alps_use_new_codepoint: bool = false
+    pub saw_ech_outer: bool = false
+    pub saw_grease_sigalgs: bool = false
+    pub trust_anchors: Option<Vec<u8>> = .None
+    pub session_id_32: bool = false
+    pub opaque_alpn: Option<Vec<u8>> = .None
+}
+
+pub fn without_grease(v: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for x in v {
+        if !is_grease_u16(x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+fn contains_grease(v: [u16]) -> bool {
+    for x in v {
+        if is_grease_u16(x) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn observe_client_hello(ch: ClientHelloMsg, _is_quic: bool) -> ObservedClientHello fails { Error } {
+    check_psk_order(ch.extensions.view_of())?
+    let obs = ObservedClientHello {
+        legacy_version: ch.legacy_version,
+        sni: .None,
+        cipher_suites: ch.cipher_suites.clone(),
+        extensions: Vec.new(),
+        supported_groups: Vec.new(),
+        ec_point_formats: Vec.new(),
+        signature_algorithms: Vec.new(),
+        alpn_protocols: Vec.new(),
+        supported_versions: Vec.new(),
+        cert_compression_ids: Vec.new(),
+        record_size_limit: .None,
+        has_quic_tp: false,
+        saw_grease: contains_grease(ch.cipher_suites.view_of()),
+        session_id_32: ch.legacy_session_id.len() == 32u64,
+    }
+    let seen: Set<u16> = Set.new()
+    for x in ch.extensions {
+        if !seen.insert(x.ext_type) {
+            fail illegal()
+        }
+        obs.extensions.push(x.ext_type)
+        match x.ext_type {
+            EXT_SERVER_NAME => {
+                obs.sni = .Some(decode_server_name(x.data.view_of())?)
+            },
+            EXT_SUPPORTED_GROUPS => {
+                obs.supported_groups = decode_supported_groups(x.data.view_of())?
+            },
+            EXT_EC_POINT_FORMATS => {
+                obs.ec_point_formats = decode_ec_point_formats(x.data.view_of())?
+            },
+            EXT_SIGNATURE_ALGORITHMS => {
+                obs.signature_algorithms = decode_signature_algorithms(x.data.view_of())?
+            },
+            EXT_SIGNATURE_ALGORITHMS_CERT => {
+                obs.signature_algorithms_cert = decode_signature_algorithms_cert(x.data.view_of())?
+            },
+            EXT_DELEGATED_CREDENTIALS => {
+                obs.delegated_credential_schemes = decode_delegated_credentials(x.data.view_of())?
+            },
+            EXT_ALPN => {
+                let (text, opaque) = wire_alpn(x.data.view_of())?
+                obs.alpn_protocols = move text
+                if opaque {
+                    obs.opaque_alpn = .Some(x.data.view_of().to_vec())
+                }
+            },
+            EXT_ALPS => {
+                obs.alps_protocols = decode_alps(x.data.view_of())?
+                obs.alps_use_new_codepoint = true
+            },
+            EXT_ALPS_OLD => {
+                obs.alps_protocols = decode_alps(x.data.view_of())?
+            },
+            EXT_SUPPORTED_VERSIONS => {
+                obs.supported_versions = decode_supported_versions_client(x.data.view_of())?
+            },
+            EXT_KEY_SHARE => {
+                for entry in decode_key_share_client(x.data.view_of())? {
+                    if is_grease_u16(entry.group) {
+                        obs.saw_grease = true
+                    }
+                    if NamedGroup.from_id(entry.group) is .Some(g) {
+                        obs.key_share_groups.push(g)
+                    }
+                }
+            },
+            EXT_COMPRESS_CERTIFICATE => {
+                obs.cert_compression_ids = decode_compress_certificate(x.data.view_of())?
+            },
+            EXT_RECORD_SIZE_LIMIT => {
+                obs.record_size_limit = .Some(decode_record_size_limit(x.data.view_of())?)
+            },
+            EXT_QUIC_TRANSPORT_PARAMS => {
+                obs.has_quic_tp = true
+            },
+            EXT_TRUST_ANCHORS => {
+                obs.trust_anchors = .Some(decode_trust_anchors(x.data.view_of())?)
+            },
+            EXT_ECH => {
+                if !is_ech_inner_marker(x.data.view_of()) {
+                    obs.saw_ech_outer = true
+                }
+            },
+            _ => {},
+        }
+    }
+    obs.saw_grease_sigalgs = contains_grease(obs.signature_algorithms.view_of())
+    obs.saw_grease = obs.saw_grease
+        || contains_grease(obs.extensions.view_of())
+        || contains_grease(obs.supported_groups.view_of())
+        || contains_grease(obs.supported_versions.view_of())
+        || obs.saw_grease_sigalgs
+    obs
+}
+
+pub fn ObservedClientHello.to_spec(obs: ObservedClientHello) -> ClientHelloSpec {
+    let order: Vec<ExtensionSlot> = Vec.new()
+    let grease_seen = false
+    let new_alps = false
+    let pad = false
+    for id in obs.extensions {
+        if is_grease_u16(id) {
+            if grease_seen {
+                order.push(.GreaseTrail)
+            } else {
+                order.push(.GreaseLead)
+            }
+            grease_seen = true
+            continue
+        }
+        if id == EXT_ALPS {
+            new_alps = true
+        }
+        if id == EXT_PADDING {
+            pad = true
+        }
+        let slot: ExtensionSlot = match id {
+            EXT_SERVER_NAME => .ServerName,
+            EXT_EXTENDED_MASTER_SECRET => .ExtendedMasterSecret,
+            EXT_RENEGOTIATION_INFO => .RenegotiationInfo,
+            EXT_SUPPORTED_GROUPS => .SupportedGroups,
+            EXT_EC_POINT_FORMATS => .EcPointFormats,
+            EXT_SESSION_TICKET => .SessionTicket,
+            EXT_ALPN => .Alpn,
+            EXT_STATUS_REQUEST => .StatusRequest,
+            EXT_DELEGATED_CREDENTIALS => .DelegatedCredentials,
+            EXT_SCT => .Sct,
+            EXT_KEY_SHARE => .KeyShare,
+            EXT_PSK_KEY_EXCHANGE_MODES => .PskKeyExchangeModes,
+            EXT_SUPPORTED_VERSIONS => .SupportedVersions,
+            EXT_COMPRESS_CERTIFICATE => .CompressCertificate,
+            EXT_ALPS => .Alps,
+            EXT_ALPS_OLD => .Alps,
+            EXT_RECORD_SIZE_LIMIT => .RecordSizeLimit,
+            EXT_TRUST_ANCHORS => .TrustAnchors,
+            EXT_SIGNATURE_ALGORITHMS => .SignatureAlgorithms,
+            EXT_SIGNATURE_ALGORITHMS_CERT => .SignatureAlgorithmsCert,
+            EXT_ECH => .EncryptedClientHello,
+            EXT_QUIC_TRANSPORT_PARAMS => .QuicTransportParams,
+            EXT_PADDING => .Padding,
+            _ => continue,
+        }
+        order.push(slot)
+    }
+    ClientHelloSpec {
+        cipher_suites: without_grease(obs.cipher_suites.view_of()),
+        extension_order: move order,
+        supported_groups: without_grease(obs.supported_groups.view_of()),
+        key_share_groups: obs.key_share_groups.clone(),
+        signature_algorithms: without_grease(obs.signature_algorithms.view_of()),
+        signature_algorithms_cert: without_grease(obs.signature_algorithms_cert.view_of()),
+        delegated_credential_schemes: obs.delegated_credential_schemes.clone(),
+        alpn_protocols: obs.alpn_protocols.clone(),
+        alps_protocols: obs.alps_protocols.clone(),
+        alps_use_new_codepoint: new_alps,
+        cert_compression_ids: obs.cert_compression_ids.clone(),
+        record_size_limit: obs.record_size_limit,
+        shuffle_extensions: false,
+        pad_to_512: pad,
+        send_grease: obs.saw_grease,
+        grease_sigalgs: obs.saw_grease_sigalgs,
+        ech_grease_mode: .BoringSsl,
+        trust_anchors: obs.trust_anchors.clone(),
+        send_session_id_32: obs.session_id_32,
+        version_offer: without_grease(obs.supported_versions.view_of()),
+        opaque_alpn: obs.opaque_alpn.clone(),
+    }
+}
+
+fn decimal_list(v: [u16]) -> str {
+    let out = ""
+    for x in v {
+        if is_grease_u16(x) {
+            continue
+        }
+        if !out.is_empty() {
+            out.push("-")
+        }
+        std.text.push_u64(mut out, x.to_u64())
+    }
+    out
+}
+
+pub fn ja3_raw_string(obs: ObservedClientHello) -> str {
+    let formats = ""
+    for x in obs.ec_point_formats {
+        if !formats.is_empty() {
+            formats.push("-")
+        }
+        std.text.push_u64(mut formats, x.to_u64())
+    }
+    let ciphers = decimal_list(obs.cipher_suites.view_of())
+    let exts = decimal_list(obs.extensions.view_of())
+    let groups = decimal_list(obs.supported_groups.view_of())
+    "${obs.legacy_version},${ciphers},${exts},${groups},${formats}"
+}
+
+fn hex_words(v: [u16]) -> str {
+    let out = ""
+    for x in v {
+        if !out.is_empty() {
+            out.push(",")
+        }
+        let hi = (x >> 8).to_u8()
+        let lo = (x & 255u16).to_u8()
+        out.push(std.enc.hex_str([hi, lo]))
+    }
+    out
+}
+
+fn hash12(v: str) -> str {
+    if v.is_empty() {
+        return "000000000000"
+    }
+    let digest = signet.hash.sha256(std.bytes.of_str(v))
+    std.enc.hex_str(digest[0..6])
+}
+
+fn two_digits(n: u64) -> str {
+    if n < 10u64 {
+        return "0${n}"
+    }
+    if n > 99u64 {
+        return "99"
+    }
+    "${n}"
+}
+
+fn alphanumeric(x: u8) -> bool {
+    (x >= 48u8 && x <= 57u8)
+        || (x >= 65u8 && x <= 90u8)
+        || (x >= 97u8 && x <= 122u8)
+}
+
+fn raw_alpn_pair(raw: [u8]) -> str {
+    if raw.len() < 4u64 {
+        return "00"
+    }
+    let n = raw[2].to_u64()
+    if n == 0u64 || n > raw.len() - 3u64 {
+        return "00"
+    }
+    let a = raw[3]
+    let z = raw[2u64 + n]
+    if alphanumeric(a) && alphanumeric(z) {
+        return try {
+            std.bytes.to_str([a, z])?.clone()
+        } catch {
+            std.Malformed { at: _ } => "00",
+        }
+    }
+    let hex = std.enc.hex_str([a, z])
+    "${hex[0..1]}${hex[3..4]}"
+}
+
+fn alpn_pair(protocols: [str]) -> str {
+    if protocols.len() == 0u64 || protocols[0].is_empty() {
+        return "00"
+    }
+    let p = protocols[0]
+    let last = p.len() - 1u64
+    let a = p.byte(0u64)
+    let z = p.byte(last)
+    if alphanumeric(a) && alphanumeric(z) {
+        return "${p[0..1]}${p[last..p.len()]}"
+    }
+    let hex = std.enc.hex_str([a, z])
+    "${hex[0..1]}${hex[3..4]}"
+}
+
+pub fn ja4_string(obs: ObservedClientHello, is_quic: bool) -> str {
+    let ciphers = without_grease(obs.cipher_suites.view_of())
+    ciphers.sort()
+    let exts = without_grease(obs.extensions.view_of())
+    let count = two_digits(exts.len())
+    let hashed: Vec<u16> = Vec.new()
+    let sni = "i"
+    for x in exts {
+        if x == EXT_SERVER_NAME {
+            sni = "d"
+        } else if x != EXT_ALPN {
+            hashed.push(x)
+        }
+    }
+    hashed.sort()
+    let c = hex_words(hashed.view_of())
+    if !c.is_empty() {
+        let sigs = hex_words(without_grease(obs.signature_algorithms.view_of()).view_of())
+        if !sigs.is_empty() {
+            c.push("_")
+            c.push(sigs)
+        }
+    }
+    let vers = 0u16
+    for x in obs.supported_versions {
+        if !is_grease_u16(x) && x > vers {
+            vers = x
+        }
+    }
+    if vers == 0u16 {
+        vers = obs.legacy_version
+    }
+    let version = match vers {
+        0x0304u16 => "13",
+        0x0303u16 => "12",
+        0x0302u16 => "11",
+        0x0301u16 => "10",
+        0x0300u16 => "s3",
+        2u16 => "s2",
+        _ => "00",
+    }
+    let transport = if is_quic { "q" } else { "t" }
+    let alpn = match obs.opaque_alpn {
+        .Some(raw) => raw_alpn_pair(raw.view_of()),
+        .None => alpn_pair(obs.alpn_protocols.view_of()),
+    }
+    let c_hash = hash12(hex_words(ciphers.view_of()))
+    let e_hash = hash12(c)
+    "${transport}${version}${sni}${two_digits(ciphers.len())}${count}${alpn}_${c_hash}_${e_hash}"
+}

@@ -1,0 +1,71 @@
+namespace veil.quic
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    a + std.num.min(b, std.u64.MAX - a)
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if b != 0u64 && a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+/// Anti-amplification accounting (RFC 9000 Section 8.1) and idle timeout tracking (RFC 9000 Section 10.1).
+@derive(Copy)
+struct PathWatch {
+    validated: bool
+    rx_bytes_total: u64 = 0u64
+    tx_bytes_total: u64 = 0u64
+    blocked: bool = false
+    idle_ms: u64
+    activity_ns: u64
+    sent_since_rx: bool = false
+}
+
+fn PathWatch.new(validated: bool, idle_ms: u64, now_ns: u64) -> PathWatch {
+    PathWatch { validated, idle_ms, activity_ns: now_ns }
+}
+
+fn PathWatch.on_rx_datagram(mut w: PathWatch, bytes: u64) {
+    if !w.validated {
+        w.rx_bytes_total = sat_add(w.rx_bytes_total, bytes)
+        w.blocked = false
+    }
+}
+
+fn PathWatch.mark_validated(mut w: PathWatch) {
+    w.validated = true
+    w.blocked = false
+}
+
+fn PathWatch.can_transmit(mut w: PathWatch, size: u64) -> bool {
+    if !w.validated && sat_add(w.tx_bytes_total, size) > sat_mul(3u64, w.rx_bytes_total) {
+        w.blocked = true
+        return false
+    }
+    true
+}
+
+fn PathWatch.on_tx_datagram(mut w: PathWatch, bytes: u64, ack_eliciting: bool, now_ns: u64) {
+    if !w.validated {
+        w.tx_bytes_total = sat_add(w.tx_bytes_total, bytes)
+    }
+    if ack_eliciting && !w.sent_since_rx {
+        w.activity_ns = now_ns
+        w.sent_since_rx = true
+    }
+}
+
+fn PathWatch.on_rx_valid_packet(mut w: PathWatch, now_ns: u64) {
+    w.activity_ns = now_ns
+    w.sent_since_rx = false
+}
+
+fn PathWatch.negotiate_idle_timeout(mut w: PathWatch, peer_idle_ms: u64) {
+    if peer_idle_ms != 0u64 && (w.idle_ms == 0u64 || peer_idle_ms < w.idle_ms) {
+        w.idle_ms = peer_idle_ms
+    }
+}
+
+fn PathWatch.idle_deadline(w: PathWatch, pto_base_ns: u64) -> Option<u64> {
+    if w.idle_ms == 0u64 { return .None }
+    .Some(sat_add(w.activity_ns, std.num.max(sat_mul(w.idle_ms, 1000000u64), sat_mul(3u64, pto_base_ns))))
+}

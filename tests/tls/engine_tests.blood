@@ -1,0 +1,329 @@
+namespace tests.tls
+
+fn find_ext(exts: [veil.tls.RawExtension], ext_type: u16) -> [u8] from { exts } fails { veil.tls.Error } {
+    for i in 0u64..exts.len() {
+        if exts[i].ext_type == ext_type {
+            return exts[i].data.view_of()
+        }
+    }
+    fail veil.tls.Error.ProtocolAlert { alert: .MissingExtension }
+}
+
+fn self_signed_p256_cert(host: str, scalar_byte: u8) -> (Vec<u8>, veil.pki.SigningKey) fails { veil.tls.Error } {
+    let key = veil.pki.SigningKey.P256 { scalar: [scalar_byte; 32] }
+    let spec = veil.pki.CertSpec {
+        subject_cn: host.clone(),
+        issuer_cn: host.clone(),
+        not_before: 1700000000i64,
+        not_after: 1800000000i64,
+        client_auth: true,
+        sans: [veil.pki.SanEntry.Dns { name: host.clone() }].to_vec(),
+        permitted: Vec.new(),
+        excluded: Vec.new(),
+    }
+    let der = try {
+        veil.pki.build_x509_der(spec, key, key)?
+    } catch {
+        z => fail veil.tls.Error.Pki { kind: z },
+    }
+    (der, key)
+}
+
+fn engine_configs(
+    profile: veil.tls.ClientHelloSpec,
+    group: veil.tls.NamedGroup,
+    alg: veil.pki.CertCompressionAlg,
+) -> (veil.tls.ClientConfig, veil.tls.ServerConfig) fails { veil.tls.Error } {
+    let host = "localhost"
+    let (der, key) = self_signed_p256_cert(host, 7u8)?
+    let trust = veil.pki.TrustStore.new()
+    try {
+        trust.add_der(der)?
+    } catch {
+        z => fail veil.tls.Error.Pki { kind: z },
+    }
+    let c = veil.tls.ClientConfig {
+        spec: profile.clone(),
+        server_name: .Some(host),
+        alpn_override: .None,
+        roots: trust,
+        verify_opts: veil.pki.VerifyOptions.chrome_server(1750000000i64),
+        client_cert_chain: Vec.new(),
+        client_signing_key: .None,
+        resumption: .None,
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+    }
+    let s = veil.tls.ServerConfig {
+        cert_chain: [der].to_vec(),
+        signing_key: key,
+        alpn_protocols: ["h2"].to_vec(),
+        supported_groups: [group].to_vec(),
+        cert_compression: .Some(alg),
+        client_ca_roots: .None,
+        verify_opts: veil.pki.VerifyOptions.chrome_client(1750000000i64),
+        ticket_stek: .Some([42u8; 32]),
+        quic_transport_params: .None,
+        now_ms: 1000u64,
+    }
+    (c, s)
+}
+
+fn engine_pair(
+    c: veil.tls.ClientConfig,
+    s: veil.tls.ServerConfig,
+    seed: u8,
+) -> (veil.tls.ClientEngine, veil.tls.ServerEngine, veil.tls.EngineStepOutput) fails { veil.tls.Error } {
+    let cs = [0u8; 32]
+    cs[0] = seed
+    let ss = cs
+    ss[1] = 1u8
+    let (client, out) = veil.tls.ClientEngine.start(
+        c,
+        veil.tls.ClientRandomMaterial.from_seed(cs),
+    )?
+    let server = veil.tls.ServerEngine.new(s, veil.tls.ServerRandomMaterial.from_seed(ss))
+    (client, server, out)
+}
+
+fn finish_engine_pair(
+    mut c: veil.tls.ClientEngine,
+    mut s: veil.tls.ServerEngine,
+    flight: veil.tls.EngineStepOutput,
+) -> (veil.tls.EngineStepOutput, veil.tls.EngineStepOutput) fails { veil.tls.Error } {
+    let completed = veil.tls.EngineStepOutput {}
+    let server = veil.tls.EngineStepOutput {}
+    for chunk in flight.tx {
+        let n = chunk.bytes.len()
+        let _ = c.feed(chunk.level, chunk.bytes[0..1])?
+        let step = c.feed(chunk.level, chunk.bytes[1..n])?
+        for reply in step.tx {
+            server = s.feed(reply.level, reply.bytes)?
+        }
+        if step.handshake_complete {
+            completed = step.clone()
+        }
+    }
+    (completed, server)
+}
+
+test "standard PQ authenticates Ed25519 over QUIC and exchanges transport parameters" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.standard_pq(),
+        .X25519MlKem768,
+        .Brotli,
+    )?
+    let (cert, key) = veil.pki.localhost_self_signed_ed25519([22u8; 32], 1750000000i64)?
+    cfg.roots = veil.pki.TrustStore.new()
+    cfg.roots.add_der(cert)?
+    srv.cert_chain = [cert].to_vec()
+    srv.signing_key = key
+    cfg.quic_transport_params = .Some([42u8].to_vec())
+    srv.quic_transport_params = .Some([43u8].to_vec())
+    srv.alpn_protocols = ["h3"].to_vec()
+
+    let (c, s, first) = engine_pair(cfg, srv, 11u8)?
+    let flight = s.feed(.Initial, first.tx[0].bytes)?
+    let .Some(client_tp) = flight.peer_quic_tp else {
+        fail veil.tls.Error.InvalidState
+    }
+    assert client_tp.view_of().eq([42u8])
+
+    let saw = false
+    let complete = false
+    for msg in flight.tx {
+        let step = c.feed(msg.level, msg.bytes)?
+        if step.peer_quic_tp is .Some(tp) {
+            saw = tp.view_of().eq([43u8])
+        }
+        for reply in step.tx {
+            complete = s.feed(reply.level, reply.bytes)?.handshake_complete
+        }
+    }
+    assert saw
+    assert complete
+}
+
+test "engine negotiates hybrid Brotli and classical zlib flights" {
+    for i in 0u64..2u64 {
+        let group = if i == 0u64 {
+            veil.tls.NamedGroup.X25519MlKem768
+        } else {
+            veil.tls.NamedGroup.X25519
+        }
+        let alg = if i == 0u64 {
+            veil.pki.CertCompressionAlg.Brotli
+        } else {
+            veil.pki.CertCompressionAlg.Zlib
+        }
+        let profile = if i == 0u64 {
+            veil.tls.ClientHelloSpec.chrome157()
+        } else {
+            veil.tls.ClientHelloSpec.safari26_4()
+        }
+        let (cfg, srv) = engine_configs(profile, group, alg)?
+        let (c, s, first) = engine_pair(cfg, srv, 3u8)?
+        let flight = s.feed(.Initial, first.tx[0].bytes)?
+        let sh = veil.tls.decode_server_hello(
+            flight.tx[0].bytes[4..flight.tx[0].bytes.len()],
+        )?
+        let k = veil.tls.decode_key_share_server(
+            find_ext(sh.extensions, veil.tls.EXT_KEY_SHARE)?,
+        )?
+        assert k.group == group.id()
+
+        let compressed = false
+        for msg in flight.tx {
+            if msg.bytes[0] == veil.tls.HS_COMPRESSED_CERTIFICATE {
+                let cc = veil.tls.decode_compressed_certificate(
+                    msg.bytes[4..msg.bytes.len()],
+                )?
+                compressed = cc.alg_id == alg.id()
+            }
+        }
+        assert compressed
+
+        let (client, server) = finish_engine_pair(mut c, mut s, flight)?
+        assert client.handshake_complete
+        assert server.handshake_complete
+        assert client.negotiated_alpn == .Some("h2")
+        let .Some((_, ct)) = client.tx_secret else {
+            fail veil.tls.Error.InvalidState
+        }
+        let .Some((_, sr)) = server.rx_secret else {
+            fail veil.tls.Error.InvalidState
+        }
+        assert ct.secret.view_of().eq(sr.secret)
+    }
+}
+
+test "engine uses the SHA384 transcript for P384 and rejects an invalid Finished" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .Secp384r1,
+        .Zlib,
+    )?
+    cfg.spec.key_share_groups = [veil.tls.NamedGroup.Secp384r1].to_vec()
+    cfg.spec.cipher_suites = [0x1302u16].to_vec()
+
+    let (c, s, first) = engine_pair(cfg, srv, 12u8)?
+    let flight = s.feed(.Initial, first.tx[0].bytes)?
+    let valid = c.clone()
+    let (client, server) = finish_engine_pair(mut valid, mut s, flight)?
+    assert client.negotiated_suite == .Some(veil.tls.CipherSuite.Aes256GcmSha384)
+    assert server.handshake_complete
+
+    for msg in flight.tx {
+        if msg.bytes[0] == veil.tls.HS_FINISHED {
+            let corrupt = msg.bytes.clone()
+            corrupt[4] ^= 1u8
+            let res = try c.feed(msg.level, corrupt)
+            assert res is .Err(veil.tls.Error.ProtocolAlert { alert: .DecryptError })
+        } else {
+            let _ = c.feed(msg.level, msg.bytes)?
+        }
+    }
+}
+
+test "engine retries once for a fresh P256 share" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .Secp256r1,
+        .Zlib,
+    )?
+    let (c, s, first) = engine_pair(cfg, srv, 4u8)?
+    let retry = s.feed(.Initial, first.tx[0].bytes)?
+    let second = c.feed(.Initial, retry.tx[0].bytes)?
+    let duplicate = c.clone()
+    let dup_res = try duplicate.feed(.Initial, retry.tx[0].bytes)
+    assert dup_res is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+
+    let flight = s.feed(.Initial, second.tx[0].bytes)?
+    let (client, server) = finish_engine_pair(mut c, mut s, flight)?
+    assert client.handshake_complete
+    assert server.handshake_complete
+}
+
+test "engine resumes using a ticket and authenticates its binder" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    let (c, s, first) = engine_pair(cfg, srv, 5u8)?
+    let flight = s.feed(.Initial, first.tx[0].bytes)?
+    let _ = finish_engine_pair(mut c, mut s, flight)?
+
+    let issued = s.issue_new_session_ticket(60u32)?
+    let received = c.feed(.Application, issued)?
+    let cache = veil.tls.SessionCache.new()
+    cache.put("localhost", received.new_tickets[0])
+    cfg.resumption = cache.take("localhost", 1010u64)
+    cfg.now_ms = 1010u64
+
+    let (resumed, peer, offer) = engine_pair(cfg, srv, 6u8)?
+    let bad = offer.tx[0].bytes.clone()
+    let n = bad.len()
+    bad[n - 1u64] ^= 1u8
+    let other = peer.clone()
+    let bad_res = try other.feed(.Initial, bad)
+    assert bad_res is .Err(veil.tls.Error.ProtocolAlert { alert: .DecryptError })
+
+    let accepted = peer.feed(.Initial, offer.tx[0].bytes)?
+    for msg in accepted.tx {
+        assert msg.bytes[0] != veil.tls.HS_CERTIFICATE
+        assert msg.bytes[0] != veil.tls.HS_COMPRESSED_CERTIFICATE
+        assert msg.bytes[0] != veil.tls.HS_CERTIFICATE_VERIFY
+    }
+    let (left, right) = finish_engine_pair(mut resumed, mut peer, accepted)?
+    assert left.handshake_complete
+    assert right.handshake_complete
+    assert left.resumed_psk
+    assert right.resumed_psk
+}
+
+test "engine requires a trusted client certificate and proof of possession" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    cfg.client_cert_chain = srv.cert_chain.clone()
+    cfg.client_signing_key = .Some(srv.signing_key)
+    srv.client_ca_roots = .Some(cfg.roots.clone())
+
+    let (c, s, first) = engine_pair(cfg, srv, 7u8)?
+    let flight = s.feed(.Initial, first.tx[0].bytes)?
+    let (a, b) = finish_engine_pair(mut c, mut s, flight)?
+    assert a.handshake_complete
+    assert b.handshake_complete
+
+    srv.client_ca_roots = .Some(veil.pki.TrustStore.new())
+    let (cc, ss, ch) = engine_pair(cfg, srv, 8u8)?
+    let f = ss.feed(.Initial, ch.tx[0].bytes)?
+    let untrusted = try finish_engine_pair(mut cc, mut ss, f)
+    assert untrusted is .Err(veil.tls.Error.Pki { kind: .UntrustedIssuer })
+}
+
+test "engine rejects downgrade markers and plaintext across the key boundary" {
+    let (cfg, srv) = engine_configs(
+        veil.tls.ClientHelloSpec.safari26_4(),
+        .X25519,
+        .Zlib,
+    )?
+    let (c, s, first) = engine_pair(cfg, srv, 9u8)?
+    let flight = s.feed(.Initial, first.tx[0].bytes)?
+
+    let wire = flight.tx[0].bytes.clone()
+    let alternate = c.clone()
+    wire.push(veil.tls.HS_ENCRYPTED_EXTENSIONS)
+    let cross = try alternate.feed(.Initial, wire)
+    assert cross is .Err(veil.tls.Error.ProtocolAlert { alert: .UnexpectedMessage })
+
+    let sh = flight.tx[0].bytes.clone()
+    for i in 0u64..8u64 {
+        sh[30u64 + i] = veil.tls.DOWNGRADE_TLS12_SENTINEL[i]
+    }
+    let downgrade = try c.feed(.Initial, sh)
+    assert downgrade is .Err(veil.tls.Error.ProtocolAlert { alert: .IllegalParameter })
+}

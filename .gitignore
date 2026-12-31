@@ -1,0 +1,5 @@
+.blood/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.DS_Store

@@ -1,0 +1,150 @@
+namespace veil
+
+/// Thread- and task-safe shareable RFC 6265bis Cookie Store (`std.sync.Shared<std.sync.Mutex<CookieJar>>`).
+/// Can be passed into a `Client`, shared across multiple live `Session` tabs and `std.tasks` workers,
+/// mutated at runtime, and persisted to/from JSON on disk or in memory.
+pub linear struct CookieStore {
+    inner: std.sync.Shared<std.sync.Mutex<veil.browser.CookieJar>>
+}
+
+pub fn CookieStore.new() -> CookieStore {
+    CookieStore {
+        inner: std.sync.Shared.new_mutex(veil.browser.CookieJar.new()),
+    }
+}
+
+pub fn CookieStore.from_jar(move jar: veil.browser.CookieJar) -> CookieStore {
+    CookieStore {
+        inner: std.sync.Shared.new_mutex(move jar),
+    }
+}
+
+pub fn CookieStore.from_json(text: str) -> CookieStore fails { Error } {
+    let jar = try {
+        veil.browser.CookieJar.from_json(text)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    CookieStore.from_jar(move jar)
+}
+
+pub fn CookieStore.load_file(path: str) -> CookieStore needs { std.sys.Fs } fails { Error } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail Error.io("cannot read cookie store file"),
+    }
+    let text = try {
+        std.bytes.to_str(bytes.view_of())?.clone()
+    } catch {
+        _ => fail Error.json("cookie store file is not valid UTF-8"),
+    }
+    CookieStore.from_json(text)?
+}
+
+pub fn CookieStore.save_file(store: CookieStore, path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let json = store.to_json()
+    let bytes = std.bytes.of_str(json)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        _ => fail Error.io("cannot write cookie store file"),
+    }
+}
+
+/// Increments the atomic reference count to hand an owned `CookieStore` handle to another `Client`, `Session`, or task.
+pub fn CookieStore.share(store: CookieStore) -> CookieStore {
+    CookieStore {
+        inner: store.inner.share(),
+    }
+}
+
+/// Releases this `CookieStore` handle (the underlying `CookieJar` lives until the last handle closes).
+pub fn CookieStore.close(move store: CookieStore) {
+    let CookieStore { inner } = move store
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn CookieStore.len(store: CookieStore) -> u64 {
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        jar.items.len()
+    }
+}
+
+pub fn CookieStore.clear(store: CookieStore) {
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        jar.clear()
+    }
+}
+
+pub fn CookieStore.set(
+    store: CookieStore,
+    scope: veil.browser.CookieScope,
+    name: str,
+    value: str,
+) -> () fails { Error } {
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        try {
+            jar.set(scope, name, value)?
+        } catch {
+            e => fail Error.from_http(e),
+        }
+    }
+}
+
+pub fn CookieStore.get(
+    store: CookieStore,
+    url_str: str,
+    name: str,
+) -> Option<str> needs { std.sys.Clock } fails { Error } {
+    let url = try {
+        veil.http.Url.parse(url_str)?
+    } catch {
+        e => fail Error.from_http(e),
+    }
+    let now = wall_unix_sec()
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        jar.get(url, name, now)
+    }
+}
+
+pub fn CookieStore.to_json(store: CookieStore) -> str {
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        jar.to_json()
+    }
+}
+
+pub fn CookieStore.snapshot_jar(store: CookieStore) -> veil.browser.CookieJar {
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        jar.clone()
+    }
+}
+
+pub fn CookieStore.ingest_response_cookies(
+    store: CookieStore,
+    req_url: veil.http.Url,
+    resp: veil.http.ResponseHead,
+    now_unix: i64,
+) {
+    let lines = resp.headers.get_all("set-cookie")
+    if lines.len() == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        for i in 0u64..lines.len() {
+            let _ = jar.ingest_set_cookie(req_url, lines[i], now_unix)
+        }
+    }
+}
+
+pub fn CookieStore.cookie_header_for(
+    store: CookieStore,
+    req_url: veil.http.Url,
+    initiator: Option<veil.http.Origin>,
+    intent: veil.browser.Intent,
+    now_unix: i64,
+) -> Option<str> {
+    std.sync.Shared.with_mutex(store.inner) { mut jar =>
+        jar.cookie_header_for(req_url, initiator, intent, now_unix)
+    }
+}

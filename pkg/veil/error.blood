@@ -1,0 +1,64 @@
+namespace veil
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Io
+    Dns
+    Timeout
+    RedirectLimitExceeded
+    Pki
+    Tls
+    Quic
+    Http
+    Json
+    ProtocolMismatch
+}
+
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    pub pki: Option<veil.pki.Error> = .None
+    pub tls: Option<veil.tls.Error> = .None
+    pub quic: Option<veil.quic.Error> = .None
+    pub http: Option<veil.http.Error> = .None
+}
+
+pub fn Error.io(msg: str) -> Error {
+    Error { kind: .Io, message: msg.clone() }
+}
+
+pub fn Error.dns(host: str) -> Error {
+    Error { kind: .Dns, message: host.clone() }
+}
+
+pub fn Error.timeout() -> Error {
+    Error { kind: .Timeout, message: "operation timed out" }
+}
+
+pub fn Error.redirect_limit() -> Error {
+    Error { kind: .RedirectLimitExceeded, message: "maximum redirect limit exceeded" }
+}
+
+pub fn Error.from_pki(e: veil.pki.Error) -> Error {
+    Error { kind: .Pki, message: "certificate verification failed", pki: .Some(e) }
+}
+
+pub fn Error.from_tls(e: veil.tls.Error) -> Error {
+    Error { kind: .Tls, message: "tls protocol error", tls: .Some(e) }
+}
+
+pub fn Error.from_quic(e: veil.quic.Error) -> Error {
+    Error { kind: .Quic, message: "quic transport error", quic: .Some(e) }
+}
+
+pub fn Error.from_http(e: veil.http.Error) -> Error {
+    Error { kind: .Http, message: "http protocol error", http: .Some(e) }
+}
+
+pub fn Error.json(msg: str) -> Error {
+    Error { kind: .Json, message: msg.clone() }
+}
+
+pub fn Error.protocol_mismatch(msg: str) -> Error {
+    Error { kind: .ProtocolMismatch, message: msg.clone() }
+}

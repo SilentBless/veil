@@ -1,0 +1,574 @@
+namespace veil.tls
+
+pub const HS_CLIENT_HELLO: u8 = 1u8
+pub const HS_SERVER_HELLO: u8 = 2u8
+pub const HS_NEW_SESSION_TICKET: u8 = 4u8
+pub const HS_END_OF_EARLY_DATA: u8 = 5u8
+pub const HS_ENCRYPTED_EXTENSIONS: u8 = 8u8
+pub const HS_CERTIFICATE: u8 = 11u8
+pub const HS_CERTIFICATE_REQUEST: u8 = 13u8
+pub const HS_CERTIFICATE_VERIFY: u8 = 15u8
+pub const HS_FINISHED: u8 = 20u8
+pub const HS_KEY_UPDATE: u8 = 24u8
+pub const HS_COMPRESSED_CERTIFICATE: u8 = 25u8
+
+pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8,
+    0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8,
+    0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
+    0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8,
+]
+pub const DOWNGRADE_TLS12_SENTINEL: [u8; 8] = [0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8]
+pub const DOWNGRADE_TLS11_SENTINEL: [u8; 8] = [0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x00u8]
+
+/// Declarative TLS 1.3 24-bit (`U24`) handshake envelope powered by `octet.Choice`.
+@derive(Copy, octet.Choice)
+@octet.Choice(be, tag_bytes: 1, length_bytes: 3)
+pub enum HandshakeEnvelope {
+    @octet.Choice(tag: 1) ClientHello([u8])
+    @octet.Choice(tag: 2) ServerHello([u8])
+    @octet.Choice(tag: 4) NewSessionTicket([u8])
+    @octet.Choice(tag: 5) EndOfEarlyData
+    @octet.Choice(tag: 8) EncryptedExtensions([u8])
+    @octet.Choice(tag: 11) Certificate([u8])
+    @octet.Choice(tag: 13) CertificateRequest([u8])
+    @octet.Choice(tag: 15) CertificateVerify([u8])
+    @octet.Choice(tag: 20) Finished([u8])
+    @octet.Choice(tag: 24) KeyUpdate(u8)
+    @octet.Choice(tag: 25) CompressedCertificate([u8])
+    @octet.Choice(unknown) Unknown(u8, [u8])
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service HandshakeRawWire {
+    fn msg_type() -> u8
+    @octet.length_of(body, limit: 16777215) fn length() -> octet.U24
+    fn body() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service ClientHelloWire {
+    fn legacy_version() -> u16
+    fn random() -> [u8; 32]
+    @octet.length_of(legacy_session_id, limit: 32) fn session_id_len() -> u8
+    fn legacy_session_id() -> [u8]
+    @octet.length_of(cipher_suites, min: 2, limit: 65534) fn suites_len() -> u16
+    fn cipher_suites() -> [u16]
+    @octet.length_of(legacy_compression_methods, min: 1, limit: 255) fn comp_len() -> u8
+    fn legacy_compression_methods() -> [u8]
+    @octet.length_of(extensions, limit: 65535) fn ext_len() -> u16
+    fn extensions() -> [ExtensionWire.View]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service ServerHelloWire {
+    fn legacy_version() -> u16
+    fn random() -> [u8; 32]
+    @octet.length_of(legacy_session_id_echo, limit: 32) fn session_id_len() -> u8
+    fn legacy_session_id_echo() -> [u8]
+    fn cipher_suite() -> u16
+    fn legacy_compression_method() -> u8
+    @octet.length_of(extensions, limit: 65535) fn ext_len() -> u16
+    fn extensions() -> [ExtensionWire.View]
+}
+
+@derive(octet.Embedded)
+@octet.be
+pub service CertificateEntryWire {
+    @octet.length_of(cert_der, min: 1, limit: 16777215) fn cert_len() -> octet.U24
+    fn cert_der() -> [u8]
+    @octet.length_of(extensions, limit: 65535) fn ext_len() -> u16
+    fn extensions() -> [ExtensionWire.View]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service CertificateWire {
+    @octet.length_of(request_context, limit: 255) fn context_len() -> u8
+    fn request_context() -> [u8]
+    @octet.length_of(entries, limit: 16777215) fn entries_len() -> octet.U24
+    fn entries() -> [CertificateEntryWire.View]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service CompressedCertificateWire {
+    fn alg_id() -> u16
+    fn uncompressed_len() -> octet.U24
+    @octet.length_of(compressed_bytes, min: 1, limit: 16777215) fn comp_len() -> octet.U24
+    fn compressed_bytes() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service CertificateRequestWire {
+    @octet.length_of(request_context, limit: 255) fn context_len() -> u8
+    fn request_context() -> [u8]
+    @octet.length_of(extensions, limit: 65535) fn ext_len() -> u16
+    fn extensions() -> [ExtensionWire.View]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service CertificateVerifyWire {
+    fn scheme() -> u16
+    @octet.length_of(signature, limit: 65535) fn sig_len() -> u16
+    fn signature() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+pub service NewSessionTicketWire {
+    fn ticket_lifetime() -> u32
+    fn ticket_age_add() -> u32
+    @octet.length_of(ticket_nonce, limit: 255) fn nonce_len() -> u8
+    fn ticket_nonce() -> [u8]
+    @octet.length_of(ticket, min: 1, limit: 65535) fn ticket_len() -> u16
+    fn ticket() -> [u8]
+    @octet.length_of(extensions, limit: 65535) fn ext_len() -> u16
+    fn extensions() -> [ExtensionWire.View]
+}
+
+pub fn has_downgrade_sentinel(server_random: [u8; 32]) -> bool {
+    let tail = server_random[24..32]
+    tail.eq(DOWNGRADE_TLS12_SENTINEL) || tail.eq(DOWNGRADE_TLS11_SENTINEL)
+}
+
+@derive(Copy)
+pub struct HandshakeFrame {
+    pub msg_type: u8
+    pub body_offset: u64
+    pub body_len: u64
+    pub total_len: u64
+}
+
+pub fn parse_handshake_frame(src: [u8]) -> HandshakeFrame fails { Error } {
+    // HandshakeEnvelope automatically enforces 0-byte EndOfEarlyData and 1-byte KeyUpdate!
+    let (_, rest) = HandshakeEnvelope.read(src) catch {
+        octet.Error.NeedMore { .. } => fail Error.NeedMore,
+        _ => fail malformed(),
+    }
+    let total_len = src.len() - rest.len()
+    HandshakeFrame {
+        msg_type: src[0],
+        body_offset: 4u64,
+        body_len: total_len - 4u64,
+        total_len,
+    }
+}
+
+pub fn write_handshake_msg(msg_type: u8, body: [u8], mut out: Vec<u8>) fails { Error } {
+    let _ = try {
+        HandshakeRawWire.append(mut out, msg_type: msg_type, body: body)?
+    } catch {
+        _ => fail malformed(),
+    }
+}
+
+fn check_psk_order(exts: [RawExtension]) fails { Error } {
+    for i in 0u64..exts.len() {
+        if exts[i].ext_type == EXT_PRE_SHARED_KEY && i + 1u64 != exts.len() {
+            fail illegal()
+        }
+    }
+}
+
+pub struct CertificateEntry {
+    pub cert_der: Vec<u8>
+    pub extensions: Vec<RawExtension>
+}
+
+pub struct ClientHelloMsg {
+    pub legacy_version: u16
+    pub random: [u8; 32]
+    pub legacy_session_id: Vec<u8>
+    pub cipher_suites: Vec<u16>
+    pub legacy_compression_methods: Vec<u8>
+    pub extensions: Vec<RawExtension>
+}
+
+fn client_hello_from_view(view: ClientHelloWire.View) -> ClientHelloMsg fails { Error } {
+    let random = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut random, view.random())
+    let extensions = collect_extensions(view.extensions())?
+    check_psk_order(extensions.view_of())?
+    ClientHelloMsg {
+        legacy_version: view.legacy_version(),
+        random,
+        legacy_session_id: view.legacy_session_id().to_vec(),
+        cipher_suites: view.cipher_suites().to_vec(),
+        legacy_compression_methods: view.legacy_compression_methods().to_vec(),
+        extensions,
+    }
+}
+
+pub fn encode_client_hello(v: ClientHelloMsg) -> Vec<u8> fails { Error } {
+    check_psk_order(v.extensions.view_of())?
+    if v.legacy_session_id.len() > 32u64 {
+        fail illegal()
+    }
+    let ext_fields = raw_extension_fields(v.extensions.view_of())?
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        ClientHelloWire.append(
+            mut out,
+            legacy_version: v.legacy_version,
+            random: v.random,
+            legacy_session_id: v.legacy_session_id.view_of(),
+            cipher_suites: v.cipher_suites.view_of(),
+            legacy_compression_methods: v.legacy_compression_methods.view_of(),
+            extensions: ext_fields.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_client_hello(b: [u8]) -> ClientHelloMsg fails { Error } {
+    if b.len() >= 35u64 && b[34].to_u64() > 32u64 && 35u64 + b[34].to_u64() <= b.len() {
+        fail illegal()
+    }
+    let view = try { ClientHelloWire.view(b)? } catch { _ => fail malformed() }
+    client_hello_from_view(view)?
+}
+
+/// Decodes a `ClientHello` from the front of `b` and returns `(msg, trailing_padding_slice)` for RFC 9849 `EncodedClientHelloInner`.
+fn decode_client_hello_with_tail(b: [u8]) -> (ClientHelloMsg, [u8]) from { b } fails { Error } {
+    let (view, tail) = try { ClientHelloWire.read(b)? } catch { _ => fail malformed() }
+    (client_hello_from_view(view)?, tail)
+}
+
+pub struct ServerHelloMsg {
+    pub legacy_version: u16
+    pub random: [u8; 32]
+    pub legacy_session_id_echo: Vec<u8>
+    pub cipher_suite: u16
+    pub legacy_compression_method: u8
+    pub extensions: Vec<RawExtension>
+}
+
+pub fn encode_server_hello(v: ServerHelloMsg) -> Vec<u8> fails { Error } {
+    if v.legacy_session_id_echo.len() > 32u64 {
+        fail illegal()
+    }
+    let ext_fields = raw_extension_fields(v.extensions.view_of())?
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        ServerHelloWire.append(
+            mut out,
+            legacy_version: v.legacy_version,
+            random: v.random,
+            legacy_session_id_echo: v.legacy_session_id_echo.view_of(),
+            cipher_suite: v.cipher_suite,
+            legacy_compression_method: v.legacy_compression_method,
+            extensions: ext_fields.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_server_hello(b: [u8]) -> ServerHelloMsg fails { Error } {
+    if b.len() >= 35u64 && b[34].to_u64() > 32u64 && 35u64 + b[34].to_u64() <= b.len() {
+        fail illegal()
+    }
+    let view = try { ServerHelloWire.view(b)? } catch { _ => fail malformed() }
+    let random = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut random, view.random())
+    let extensions = collect_extensions(view.extensions())?
+    ServerHelloMsg {
+        legacy_version: view.legacy_version(),
+        random,
+        legacy_session_id_echo: view.legacy_session_id_echo().to_vec(),
+        cipher_suite: view.cipher_suite(),
+        legacy_compression_method: view.legacy_compression_method(),
+        extensions,
+    }
+}
+
+pub struct EncryptedExtensionsMsg {
+    pub extensions: Vec<RawExtension>
+}
+
+pub fn encode_encrypted_extensions(v: EncryptedExtensionsMsg) -> Vec<u8> fails { Error } {
+    encode_extensions(v.extensions.view_of())?
+}
+
+pub fn decode_encrypted_extensions(b: [u8]) -> EncryptedExtensionsMsg fails { Error } {
+    EncryptedExtensionsMsg {
+        extensions: decode_extensions(b)?,
+    }
+}
+
+pub struct CertificateMsg {
+    pub request_context: Vec<u8>
+    pub entries: Vec<CertificateEntry>
+}
+
+pub fn encode_certificate(v: CertificateMsg) -> Vec<u8> fails { Error } {
+    let ext_storage: Vec<Vec<ExtensionWire.Fields>> = Vec.with_capacity(v.entries.len())
+    for i in 0u64..v.entries.len() {
+        ext_storage.push(raw_extension_fields(v.entries[i].extensions.view_of())?)
+    }
+    let entry_fields = Vec.with_capacity<CertificateEntryWire.Fields>(v.entries.len())
+    for i in 0u64..v.entries.len() {
+        entry_fields.push(CertificateEntryWire.Fields {
+            cert_der: v.entries[i].cert_der.view_of(),
+            extensions: ext_storage[i].view_of(),
+        })
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        CertificateWire.append(
+            mut out,
+            request_context: v.request_context.view_of(),
+            entries: entry_fields.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_certificate(b: [u8]) -> CertificateMsg fails { Error } {
+    let view = try { CertificateWire.view(b)? } catch { _ => fail malformed() }
+    let entries: Vec<CertificateEntry> = Vec.with_capacity(view.entries().len())
+    let it = view.entries().iter()
+    while !it.is_empty() {
+        let item = try { CertificateEntryWire.next(mut it)? } catch { _ => fail malformed() }
+        entries.push(CertificateEntry {
+            cert_der: item.cert_der().to_vec(),
+            extensions: collect_extensions(item.extensions())?,
+        })
+    }
+    CertificateMsg {
+        request_context: view.request_context().to_vec(),
+        entries,
+    }
+}
+
+pub struct CompressedCertificateMsg {
+    pub alg_id: u16
+    pub uncompressed_len: u32
+    pub compressed_bytes: Vec<u8>
+}
+
+pub fn encode_compressed_certificate(v: CompressedCertificateMsg) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        CompressedCertificateWire.append(
+            mut out,
+            alg_id: v.alg_id,
+            uncompressed_len: v.uncompressed_len,
+            compressed_bytes: v.compressed_bytes.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_compressed_certificate(b: [u8]) -> CompressedCertificateMsg fails { Error } {
+    let view = try { CompressedCertificateWire.view(b)? } catch { _ => fail malformed() }
+    CompressedCertificateMsg {
+        alg_id: view.alg_id(),
+        uncompressed_len: view.uncompressed_len(),
+        compressed_bytes: view.compressed_bytes().to_vec(),
+    }
+}
+
+pub struct CertificateRequestMsg {
+    pub request_context: Vec<u8>
+    pub extensions: Vec<RawExtension>
+}
+
+pub fn encode_certificate_request(v: CertificateRequestMsg) -> Vec<u8> fails { Error } {
+    let ext_fields = raw_extension_fields(v.extensions.view_of())?
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        CertificateRequestWire.append(
+            mut out,
+            request_context: v.request_context.view_of(),
+            extensions: ext_fields.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_certificate_request(b: [u8]) -> CertificateRequestMsg fails { Error } {
+    let view = try { CertificateRequestWire.view(b)? } catch { _ => fail malformed() }
+    CertificateRequestMsg {
+        request_context: view.request_context().to_vec(),
+        extensions: collect_extensions(view.extensions())?,
+    }
+}
+
+pub struct CertificateVerifyMsg {
+    pub scheme: u16
+    pub signature: Vec<u8>
+}
+
+pub fn encode_certificate_verify(v: CertificateVerifyMsg) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        CertificateVerifyWire.append(
+            mut out,
+            scheme: v.scheme,
+            signature: v.signature.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_certificate_verify(b: [u8]) -> CertificateVerifyMsg fails { Error } {
+    let view = try { CertificateVerifyWire.view(b)? } catch { _ => fail malformed() }
+    CertificateVerifyMsg {
+        scheme: view.scheme(),
+        signature: view.signature().to_vec(),
+    }
+}
+
+pub struct FinishedMsg {
+    pub verify_data: Vec<u8>
+}
+
+pub fn encode_finished(v: FinishedMsg) -> Vec<u8> fails { Error } {
+    if v.verify_data.len() == 0u64 {
+        fail malformed()
+    }
+    v.verify_data.clone()
+}
+
+pub fn decode_finished(b: [u8]) -> FinishedMsg fails { Error } {
+    if b.len() == 0u64 {
+        fail malformed()
+    }
+    FinishedMsg { verify_data: b.to_vec() }
+}
+
+pub struct NewSessionTicketMsg {
+    pub ticket_lifetime: u32
+    pub ticket_age_add: u32
+    pub ticket_nonce: Vec<u8>
+    pub ticket: Vec<u8>
+    pub extensions: Vec<RawExtension>
+}
+
+pub fn encode_new_session_ticket(v: NewSessionTicketMsg) -> Vec<u8> fails { Error } {
+    let ext_fields = raw_extension_fields(v.extensions.view_of())?
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        NewSessionTicketWire.append(
+            mut out,
+            ticket_lifetime: v.ticket_lifetime,
+            ticket_age_add: v.ticket_age_add,
+            ticket_nonce: v.ticket_nonce.view_of(),
+            ticket: v.ticket.view_of(),
+            extensions: ext_fields.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+pub fn decode_new_session_ticket(b: [u8]) -> NewSessionTicketMsg fails { Error } {
+    let view = try { NewSessionTicketWire.view(b)? } catch { _ => fail malformed() }
+    NewSessionTicketMsg {
+        ticket_lifetime: view.ticket_lifetime(),
+        ticket_age_add: view.ticket_age_add(),
+        ticket_nonce: view.ticket_nonce().to_vec(),
+        ticket: view.ticket().to_vec(),
+        extensions: collect_extensions(view.extensions())?,
+    }
+}
+
+@derive(Copy)
+pub struct KeyUpdateMsg {
+    pub request_update: bool
+}
+
+pub fn encode_key_update(v: KeyUpdateMsg) -> Vec<u8> {
+    let flag = if v.request_update { 1u8 } else { 0u8 }
+    [flag].to_vec()
+}
+
+pub fn decode_key_update(b: [u8]) -> KeyUpdateMsg fails { Error } {
+    if b.len() != 1u64 {
+        fail malformed()
+    }
+    let request_update = match b[0] {
+        0u8 => false,
+        1u8 => true,
+        _ => fail illegal(),
+    }
+    KeyUpdateMsg { request_update }
+}
+
+pub fn ServerHelloMsg.is_hello_retry_request(v: ServerHelloMsg) -> bool {
+    v.random[0..32].eq(HELLO_RETRY_REQUEST_RANDOM)
+}
+
+/// Returns the complete handshake frame and the length of the prefix to hash for PSK binders.
+pub fn encode_client_hello_with_psk_placeholder(ch: ClientHelloMsg) -> (Vec<u8>, u64) fails { Error } {
+    let n = ch.extensions.len()
+    if n == 0u64 || ch.extensions[n - 1u64].ext_type != EXT_PRE_SHARED_KEY {
+        fail illegal()
+    }
+    let psk = decode_offered_psks(ch.extensions[n - 1u64].data)?
+    let body = encode_client_hello(ch)?
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        HandshakeEnvelope.append(mut out, .ClientHello(body.view_of()))?
+    } catch {
+        _ => fail malformed(),
+    }
+    let prefix = out.len() - psk.binders_wire_len
+    let at = prefix + 2u64
+    for tag in psk.binders {
+        at += 1u64
+        for i in 0u64..tag.len() {
+            out[at + i] = 0u8
+        }
+        at += tag.len()
+    }
+    (out, prefix)
+}
+
+pub fn patch_client_hello_psk_binders(mut frame: [u8], binders: [Vec<u8>]) fails { Error } {
+    let env = try { HandshakeEnvelope.view(frame)? } catch { _ => fail malformed() }
+    let .ClientHello(ch_body) = env else {
+        fail malformed()
+    }
+    let ch = decode_client_hello(ch_body)?
+    let n = ch.extensions.len()
+    if n == 0u64 || ch.extensions[n - 1u64].ext_type != EXT_PRE_SHARED_KEY {
+        fail illegal()
+    }
+    let psk = decode_offered_psks(ch.extensions[n - 1u64].data)?
+    if psk.binders.len() != binders.len() {
+        fail illegal()
+    }
+    for i in 0u64..binders.len() {
+        if psk.binders[i].len() != binders[i].len() {
+            fail illegal()
+        }
+    }
+    let at = frame.len() - psk.binders_wire_len + 2u64
+    for tag in binders {
+        at += 1u64
+        for byte in tag {
+            frame[at] = byte
+            at += 1u64
+        }
+    }
+}

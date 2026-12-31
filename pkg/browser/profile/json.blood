@@ -1,0 +1,663 @@
+namespace veil.browser
+
+priv const ASCII_DIGIT_ZERO: u8 = 0x30u8
+priv const ASCII_DIGIT_NINE: u8 = 0x39u8
+priv const ASCII_LOWER_A: u8 = 0x61u8
+priv const ASCII_LOWER_F: u8 = 0x66u8
+priv const ASCII_UPPER_A: u8 = 0x41u8
+priv const ASCII_UPPER_F: u8 = 0x46u8
+
+@derive(Copy, std.Json)
+priv struct H2SettingJson {
+    pub id: u16
+    pub value: u32
+}
+
+@derive(Copy, std.Json)
+priv struct H2PriorityJson {
+    pub exclusive: bool
+    pub stream_dep: u32
+    pub weight: u8
+}
+
+@derive(Copy, std.Json)
+priv struct H2StreamPriorityJson {
+    pub stream_id: u32
+    pub exclusive: bool
+    pub stream_dep: u32
+    pub weight: u8
+}
+
+@derive(std.Json)
+priv struct H2SpecJson {
+    pub settings: Vec<H2SettingJson>
+    pub conn_window_update: u32
+    pub pseudo_order: Vec<str>
+    pub headers_priority: Option<H2PriorityJson>
+    pub use_huffman: bool
+    pub initial_stream_id: u32
+    pub priorities: Vec<H2StreamPriorityJson>
+}
+
+@derive(Copy, std.Json)
+priv struct H3SettingJson {
+    pub id: u64
+    pub value: u64
+}
+
+@derive(std.Json)
+priv struct H3SpecJson {
+    pub settings: Vec<H3SettingJson>
+    pub pseudo_order: Vec<str>
+    pub grease_setting_id: Option<u64>
+    pub grease_setting_value: Option<u64>
+    pub grease_frame_id: Option<u64>
+    pub use_huffman: bool
+    pub grease_uni_stream_type: Option<u64>
+}
+
+@derive(std.Json)
+priv struct TlsSpecJson {
+    pub cipher_suites: Vec<u16>
+    pub extension_order: Vec<str>
+    pub supported_groups: Vec<u16>
+    pub key_share_groups: Vec<u16>
+    pub signature_algorithms: Vec<u16>
+    pub signature_algorithms_cert: Vec<u16>
+    pub delegated_credential_schemes: Vec<u16>
+    pub alpn_protocols: Vec<str>
+    pub alps_protocols: Vec<str>
+    pub alps_use_new_codepoint: bool
+    pub cert_compression_ids: Vec<u16>
+    pub record_size_limit: Option<u16>
+    pub shuffle_extensions: bool
+    pub pad_to_512: bool
+    pub send_grease: bool
+    pub grease_sigalgs: bool
+    pub ech_grease_mode: str
+    pub trust_anchors_hex: Option<str>
+    pub quic_omit_stapling: bool
+    pub quic_signature_algorithms: Vec<u16>
+    pub send_session_id_32: bool
+    pub version_offer: Vec<u16>
+    pub opaque_alpn_hex: Option<str>
+}
+
+@derive(std.Json)
+priv struct VersionInfoJson {
+    pub chosen_version: u32
+    pub available_versions: Vec<u32>
+}
+
+@derive(std.Json)
+priv struct QuicTpJson {
+    pub original_dcid_hex: Option<str>
+    pub initial_scid_hex: Option<str>
+    pub retry_scid_hex: Option<str>
+    pub stateless_reset_token_hex: Option<str>
+    pub max_idle_timeout_ms: u64
+    pub max_udp_payload_size: u64
+    pub initial_max_data: u64
+    pub initial_max_stream_data_bidi_local: u64
+    pub initial_max_stream_data_bidi_remote: u64
+    pub initial_max_stream_data_uni: u64
+    pub initial_max_streams_bidi: u64
+    pub initial_max_streams_uni: u64
+    pub ack_delay_exponent: u64
+    pub max_ack_delay_ms: u64
+    pub disable_active_migration: bool
+    pub active_connection_id_limit: u64
+    pub max_datagram_frame_size: Option<u64>
+    pub grease_param_id: Option<u64>
+    pub grease_param_hex: Option<str>
+    pub param_order: Vec<u64>
+    pub grease_quic_bit: bool
+    pub version_info: Option<VersionInfoJson>
+    pub min_ack_delay_us: Option<u64>
+}
+
+@derive(std.Json)
+priv struct ProfileJson {
+    pub name: str
+    pub kind: str
+    pub user_agent: str
+    pub accepts: AcceptMatrix
+    pub hints: Option<ClientHintsMeta>
+    pub send_priority_header: bool
+    pub tls: TlsSpecJson
+    pub h2: H2SpecJson
+    pub h3: H3SpecJson
+    pub quic_tp: QuicTpJson
+    pub captured: CapturedHashes
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= ASCII_DIGIT_ZERO && b <= ASCII_DIGIT_NINE {
+        return .Some(b - ASCII_DIGIT_ZERO)
+    }
+    if b >= ASCII_LOWER_A && b <= ASCII_LOWER_F {
+        return .Some(b - ASCII_LOWER_A + 10u8)
+    }
+    if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F {
+        return .Some(b - ASCII_UPPER_A + 10u8)
+    }
+    .None
+}
+
+priv fn decode_hex(s: str) -> Vec<u8> fails { veil.http.Error } {
+    if s.len() % 2u64 != 0u64 {
+        fail veil.http.Error.ProtocolError
+    }
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2u64)
+    let i = 0u64
+    while i < s.len() {
+        let .Some(hi) = hex_nibble(s.byte(i)) else {
+            fail veil.http.Error.ProtocolError
+        }
+        let .Some(lo) = hex_nibble(s.byte(i + 1u64)) else {
+            fail veil.http.Error.ProtocolError
+        }
+        out.push((hi << 4) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn kind_to_str(k: ProfileKind) -> str {
+    match k {
+        .Chrome151 => "chrome_151",
+        .Chrome154 => "chrome_154",
+        .Chrome157 => "chrome_157",
+        .Firefox154 => "firefox_154",
+        .Firefox155 => "firefox_155",
+        .Firefox162 => "firefox_162",
+        .Safari26_4 => "safari_26.4",
+        .Safari26 => "safari_26",
+        .Safari27_3 => "safari_27.3",
+        .Custom => "custom",
+    }
+}
+
+priv fn kind_from_str(s: str) -> ProfileKind fails { veil.http.Error } {
+    if s == "chrome_151" { return .Chrome151 }
+    if s == "chrome_154" { return .Chrome154 }
+    if s == "chrome_157" { return .Chrome157 }
+    if s == "firefox_154" { return .Firefox154 }
+    if s == "firefox_155" { return .Firefox155 }
+    if s == "firefox_162" { return .Firefox162 }
+    if s == "safari_26.4" { return .Safari26_4 }
+    if s == "safari_26" { return .Safari26 }
+    if s == "safari_27.3" { return .Safari27_3 }
+    if s == "custom" { return .Custom }
+    fail veil.http.Error.ProtocolError
+}
+
+priv fn ech_grease_to_str(m: veil.tls.EchGreaseMode) -> str {
+    match m {
+        .BoringSsl => "boringssl",
+        .NssPre3127 => "nss_pre_3127",
+        .Nss3127 => "nss_3127",
+    }
+}
+
+priv fn ech_grease_from_str(s: str) -> veil.tls.EchGreaseMode fails { veil.http.Error } {
+    if s == "boringssl" { return .BoringSsl }
+    if s == "nss_pre_3127" { return .NssPre3127 }
+    if s == "nss_3127" { return .Nss3127 }
+    fail veil.http.Error.ProtocolError
+}
+
+priv fn slot_to_str(slot: veil.tls.ExtensionSlot) -> str {
+    match slot {
+        .GreaseLead => "grease_lead",
+        .ServerName => "server_name",
+        .ExtendedMasterSecret => "extended_master_secret",
+        .RenegotiationInfo => "renegotiation_info",
+        .SupportedGroups => "supported_groups",
+        .EcPointFormats => "ec_point_formats",
+        .SessionTicket => "session_ticket",
+        .Alpn => "alpn",
+        .StatusRequest => "status_request",
+        .DelegatedCredentials => "delegated_credentials",
+        .Sct => "sct",
+        .KeyShare => "key_share",
+        .PskKeyExchangeModes => "psk_key_exchange_modes",
+        .SupportedVersions => "supported_versions",
+        .CompressCertificate => "compress_certificate",
+        .Alps => "alps",
+        .TrustAnchors => "trust_anchors",
+        .RecordSizeLimit => "record_size_limit",
+        .SignatureAlgorithms => "signature_algorithms",
+        .SignatureAlgorithmsCert => "signature_algorithms_cert",
+        .EncryptedClientHello => "encrypted_client_hello",
+        .QuicTransportParams => "quic_transport_params",
+        .GreaseTrail => "grease_trail",
+        .Padding => "padding",
+    }
+}
+
+priv fn slot_from_str(s: str) -> veil.tls.ExtensionSlot fails { veil.http.Error } {
+    if s == "grease_lead" { return .GreaseLead }
+    if s == "server_name" { return .ServerName }
+    if s == "extended_master_secret" { return .ExtendedMasterSecret }
+    if s == "renegotiation_info" { return .RenegotiationInfo }
+    if s == "supported_groups" { return .SupportedGroups }
+    if s == "ec_point_formats" { return .EcPointFormats }
+    if s == "session_ticket" { return .SessionTicket }
+    if s == "alpn" { return .Alpn }
+    if s == "status_request" { return .StatusRequest }
+    if s == "delegated_credentials" { return .DelegatedCredentials }
+    if s == "sct" { return .Sct }
+    if s == "key_share" { return .KeyShare }
+    if s == "psk_key_exchange_modes" { return .PskKeyExchangeModes }
+    if s == "supported_versions" { return .SupportedVersions }
+    if s == "compress_certificate" { return .CompressCertificate }
+    if s == "alps" { return .Alps }
+    if s == "trust_anchors" { return .TrustAnchors }
+    if s == "record_size_limit" { return .RecordSizeLimit }
+    if s == "signature_algorithms" { return .SignatureAlgorithms }
+    if s == "signature_algorithms_cert" { return .SignatureAlgorithmsCert }
+    if s == "encrypted_client_hello" || s == "grease_ech" { return .EncryptedClientHello }
+    if s == "quic_transport_params" { return .QuicTransportParams }
+    if s == "grease_trail" { return .GreaseTrail }
+    if s == "padding" { return .Padding }
+    fail veil.http.Error.ProtocolError
+}
+
+priv fn pseudo_to_str(p: veil.http.PseudoHeader) -> str {
+    match p {
+        .Method => "m",
+        .Authority => "a",
+        .Scheme => "s",
+        .Path => "p",
+    }
+}
+
+priv fn pseudo_from_str(s: str) -> veil.http.PseudoHeader fails { veil.http.Error } {
+    if s == "m" { return .Method }
+    if s == "a" { return .Authority }
+    if s == "s" { return .Scheme }
+    if s == "p" { return .Path }
+    fail veil.http.Error.ProtocolError
+}
+
+priv fn pseudo_vec_to_arr(v: [str]) -> [veil.http.PseudoHeader; 4] fails { veil.http.Error } {
+    if v.len() != 4u64 {
+        fail veil.http.Error.ProtocolError
+    }
+    [
+        pseudo_from_str(v[0])?,
+        pseudo_from_str(v[1])?,
+        pseudo_from_str(v[2])?,
+        pseudo_from_str(v[3])?,
+    ]
+}
+
+priv fn cid_to_hex(cid: Option<veil.quic.ConnectionId>) -> Option<str> {
+    match cid {
+        .Some(c) => .Some(std.enc.hex_str(c.as_slice())),
+        .None => .None,
+    }
+}
+
+priv fn cid_from_hex(hex: Option<str>) -> Option<veil.quic.ConnectionId> fails { veil.http.Error } {
+    let .Some(s) = hex else {
+        return .None
+    }
+    let bytes = decode_hex(s)?
+    let cid = try {
+        veil.quic.ConnectionId.from_slice(bytes.view_of())?
+    } catch {
+        _ => fail veil.http.Error.ProtocolError,
+    }
+    .Some(cid)
+}
+
+priv fn tls_to_json(tls: veil.tls.ClientHelloSpec) -> TlsSpecJson {
+    let ext_order: Vec<str> = Vec.with_capacity(tls.extension_order.len())
+    for i in 0u64..tls.extension_order.len() {
+        ext_order.push(slot_to_str(tls.extension_order[i]))
+    }
+    let ks_groups: Vec<u16> = Vec.with_capacity(tls.key_share_groups.len())
+    for i in 0u64..tls.key_share_groups.len() {
+        ks_groups.push(tls.key_share_groups[i].id())
+    }
+    let trust_anchors_hex: Option<str> = match tls.trust_anchors {
+        .Some(raw) => .Some(std.enc.hex_str(raw.view_of())),
+        .None => .None,
+    }
+    let opaque_alpn_hex: Option<str> = match tls.opaque_alpn {
+        .Some(raw) => .Some(std.enc.hex_str(raw.view_of())),
+        .None => .None,
+    }
+    TlsSpecJson {
+        cipher_suites: tls.cipher_suites.clone(),
+        extension_order: move ext_order,
+        supported_groups: tls.supported_groups.clone(),
+        key_share_groups: move ks_groups,
+        signature_algorithms: tls.signature_algorithms.clone(),
+        signature_algorithms_cert: tls.signature_algorithms_cert.clone(),
+        delegated_credential_schemes: tls.delegated_credential_schemes.clone(),
+        alpn_protocols: tls.alpn_protocols.clone(),
+        alps_protocols: tls.alps_protocols.clone(),
+        alps_use_new_codepoint: tls.alps_use_new_codepoint,
+        cert_compression_ids: tls.cert_compression_ids.clone(),
+        record_size_limit: tls.record_size_limit,
+        shuffle_extensions: tls.shuffle_extensions,
+        pad_to_512: tls.pad_to_512,
+        send_grease: tls.send_grease,
+        grease_sigalgs: tls.grease_sigalgs,
+        ech_grease_mode: ech_grease_to_str(tls.ech_grease_mode),
+        trust_anchors_hex: move trust_anchors_hex,
+        quic_omit_stapling: tls.quic_omit_stapling,
+        quic_signature_algorithms: tls.quic_signature_algorithms.clone(),
+        send_session_id_32: tls.send_session_id_32,
+        version_offer: tls.version_offer.clone(),
+        opaque_alpn_hex: move opaque_alpn_hex,
+    }
+}
+
+priv fn tls_from_json(j: TlsSpecJson) -> veil.tls.ClientHelloSpec fails { veil.http.Error } {
+    let ext_order: Vec<veil.tls.ExtensionSlot> = Vec.with_capacity(j.extension_order.len())
+    for i in 0u64..j.extension_order.len() {
+        ext_order.push(slot_from_str(j.extension_order[i])?)
+    }
+    let ks_groups: Vec<veil.tls.NamedGroup> = Vec.with_capacity(j.key_share_groups.len())
+    for i in 0u64..j.key_share_groups.len() {
+        let .Some(g) = veil.tls.NamedGroup.from_id(j.key_share_groups[i]) else {
+            fail veil.http.Error.ProtocolError
+        }
+        ks_groups.push(g)
+    }
+    let trust_anchors: Option<Vec<u8>> = match j.trust_anchors_hex {
+        .Some(h) => .Some(decode_hex(h)?),
+        .None => .None,
+    }
+    let opaque_alpn: Option<Vec<u8>> = match j.opaque_alpn_hex {
+        .Some(h) => .Some(decode_hex(h)?),
+        .None => .None,
+    }
+    veil.tls.ClientHelloSpec {
+        cipher_suites: j.cipher_suites.clone(),
+        extension_order: move ext_order,
+        supported_groups: j.supported_groups.clone(),
+        key_share_groups: move ks_groups,
+        signature_algorithms: j.signature_algorithms.clone(),
+        signature_algorithms_cert: j.signature_algorithms_cert.clone(),
+        delegated_credential_schemes: j.delegated_credential_schemes.clone(),
+        alpn_protocols: j.alpn_protocols.clone(),
+        alps_protocols: j.alps_protocols.clone(),
+        alps_use_new_codepoint: j.alps_use_new_codepoint,
+        cert_compression_ids: j.cert_compression_ids.clone(),
+        record_size_limit: j.record_size_limit,
+        shuffle_extensions: j.shuffle_extensions,
+        pad_to_512: j.pad_to_512,
+        send_grease: j.send_grease,
+        grease_sigalgs: j.grease_sigalgs,
+        ech_grease_mode: ech_grease_from_str(j.ech_grease_mode)?,
+        trust_anchors: move trust_anchors,
+        quic_omit_stapling: j.quic_omit_stapling,
+        quic_signature_algorithms: j.quic_signature_algorithms.clone(),
+        send_session_id_32: j.send_session_id_32,
+        version_offer: j.version_offer.clone(),
+        opaque_alpn: move opaque_alpn,
+    }
+}
+
+priv fn h2_to_json(h2: veil.http.H2FingerprintSpec) -> H2SpecJson {
+    let settings: Vec<H2SettingJson> = Vec.with_capacity(h2.settings.len())
+    for i in 0u64..h2.settings.len() {
+        settings.push(H2SettingJson { id: h2.settings[i].id, value: h2.settings[i].value })
+    }
+    let pseudo_order: Vec<str> = Vec.with_capacity(4u64)
+    for i in 0u64..4u64 {
+        pseudo_order.push(pseudo_to_str(h2.pseudo_order[i]))
+    }
+    let headers_priority: Option<H2PriorityJson> = match h2.headers_priority {
+        .Some(p) => .Some(H2PriorityJson {
+            exclusive: p.exclusive,
+            stream_dep: p.stream_dep,
+            weight: p.weight,
+        }),
+        .None => .None,
+    }
+    let priorities: Vec<H2StreamPriorityJson> = Vec.with_capacity(h2.priorities.len())
+    for i in 0u64..h2.priorities.len() {
+        let (sid, p) = h2.priorities[i]
+        priorities.push(H2StreamPriorityJson {
+            stream_id: sid,
+            exclusive: p.exclusive,
+            stream_dep: p.stream_dep,
+            weight: p.weight,
+        })
+    }
+    H2SpecJson {
+        settings: move settings,
+        conn_window_update: h2.conn_window_update,
+        pseudo_order: move pseudo_order,
+        headers_priority,
+        use_huffman: h2.use_huffman,
+        initial_stream_id: h2.initial_stream_id,
+        priorities: move priorities,
+    }
+}
+
+priv fn h2_from_json(j: H2SpecJson) -> veil.http.H2FingerprintSpec fails { veil.http.Error } {
+    let settings: Vec<veil.http.H2Setting> = Vec.with_capacity(j.settings.len())
+    for i in 0u64..j.settings.len() {
+        settings.push(veil.http.H2Setting { id: j.settings[i].id, value: j.settings[i].value })
+    }
+    let pseudo_order = pseudo_vec_to_arr(j.pseudo_order.view_of())?
+    let headers_priority: Option<veil.http.H2PrioritySpec> = match j.headers_priority {
+        .Some(p) => .Some(veil.http.H2PrioritySpec {
+            exclusive: p.exclusive,
+            stream_dep: p.stream_dep,
+            weight: p.weight,
+        }),
+        .None => .None,
+    }
+    let priorities: Vec<(u32, veil.http.H2PrioritySpec)> = Vec.with_capacity(j.priorities.len())
+    for i in 0u64..j.priorities.len() {
+        let p = j.priorities[i]
+        priorities.push((
+            p.stream_id,
+            veil.http.H2PrioritySpec {
+                exclusive: p.exclusive,
+                stream_dep: p.stream_dep,
+                weight: p.weight,
+            },
+        ))
+    }
+    veil.http.H2FingerprintSpec {
+        settings: move settings,
+        conn_window_update: j.conn_window_update,
+        pseudo_order,
+        headers_priority,
+        use_huffman: j.use_huffman,
+        initial_stream_id: if j.initial_stream_id >= 1u32 && j.initial_stream_id % 2u32 == 1u32 { j.initial_stream_id } else { 1u32 },
+        priorities: move priorities,
+    }
+}
+
+priv fn h3_to_json(h3: veil.http.H3FingerprintSpec) -> H3SpecJson {
+    let settings: Vec<H3SettingJson> = Vec.with_capacity(h3.settings.len())
+    for i in 0u64..h3.settings.len() {
+        settings.push(H3SettingJson { id: h3.settings[i].id, value: h3.settings[i].value })
+    }
+    let pseudo_order: Vec<str> = Vec.with_capacity(4u64)
+    for i in 0u64..4u64 {
+        pseudo_order.push(pseudo_to_str(h3.pseudo_order[i]))
+    }
+    let grease_setting_id: Option<u64> = .None
+    let grease_setting_value: Option<u64> = .None
+    if h3.grease_setting is .Some((gid, gval)) {
+        grease_setting_id = .Some(gid)
+        grease_setting_value = .Some(gval)
+    }
+    H3SpecJson {
+        settings: move settings,
+        pseudo_order: move pseudo_order,
+        grease_setting_id,
+        grease_setting_value,
+        grease_frame_id: h3.grease_frame_id,
+        use_huffman: h3.use_huffman,
+        grease_uni_stream_type: h3.grease_uni_stream_type,
+    }
+}
+
+priv fn h3_from_json(j: H3SpecJson) -> veil.http.H3FingerprintSpec fails { veil.http.Error } {
+    let settings: Vec<veil.http.H3Setting> = Vec.with_capacity(j.settings.len())
+    for i in 0u64..j.settings.len() {
+        settings.push(veil.http.H3Setting { id: j.settings[i].id, value: j.settings[i].value })
+    }
+    let pseudo_order = pseudo_vec_to_arr(j.pseudo_order.view_of())?
+    let grease_setting: Option<(u64, u64)> = match (j.grease_setting_id, j.grease_setting_value) {
+        (.Some(gid), .Some(gval)) => .Some((gid, gval)),
+        (.None, .None) => .None,
+        _ => fail veil.http.Error.ProtocolError,
+    }
+    veil.http.H3FingerprintSpec {
+        settings: move settings,
+        pseudo_order,
+        grease_setting,
+        grease_frame_id: j.grease_frame_id,
+        use_huffman: j.use_huffman,
+        grease_uni_stream_type: j.grease_uni_stream_type,
+    }
+}
+
+priv fn quic_tp_to_json(tp: veil.quic.TransportParams) -> QuicTpJson {
+    let reset_hex: Option<str> = match tp.stateless_reset_token {
+        .Some(tok) => .Some(std.enc.hex_str(tok)),
+        .None => .None,
+    }
+    let grease_id: Option<u64> = .None
+    let grease_hex: Option<str> = .None
+    if tp.grease_param is .Some((gid, gbytes)) {
+        grease_id = .Some(gid)
+        grease_hex = .Some(std.enc.hex_str(gbytes.view_of()))
+    }
+    let version_info: Option<VersionInfoJson> = match tp.version_info {
+        .Some(vi) => .Some(VersionInfoJson {
+            chosen_version: vi.chosen_version,
+            available_versions: vi.available_versions.clone(),
+        }),
+        .None => .None,
+    }
+    QuicTpJson {
+        original_dcid_hex: cid_to_hex(tp.original_dcid),
+        initial_scid_hex: cid_to_hex(tp.initial_scid),
+        retry_scid_hex: cid_to_hex(tp.retry_scid),
+        stateless_reset_token_hex: move reset_hex,
+        max_idle_timeout_ms: tp.max_idle_timeout_ms,
+        max_udp_payload_size: tp.max_udp_payload_size,
+        initial_max_data: tp.initial_max_data,
+        initial_max_stream_data_bidi_local: tp.initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote: tp.initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni: tp.initial_max_stream_data_uni,
+        initial_max_streams_bidi: tp.initial_max_streams_bidi,
+        initial_max_streams_uni: tp.initial_max_streams_uni,
+        ack_delay_exponent: tp.ack_delay_exponent,
+        max_ack_delay_ms: tp.max_ack_delay_ms,
+        disable_active_migration: tp.disable_active_migration,
+        active_connection_id_limit: tp.active_connection_id_limit,
+        max_datagram_frame_size: tp.max_datagram_frame_size,
+        grease_param_id: grease_id,
+        grease_param_hex: move grease_hex,
+        param_order: tp.param_order.clone(),
+        grease_quic_bit: tp.grease_quic_bit,
+        version_info: move version_info,
+        min_ack_delay_us: tp.min_ack_delay_us,
+    }
+}
+
+priv fn quic_tp_from_json(j: QuicTpJson) -> veil.quic.TransportParams fails { veil.http.Error } {
+    let reset_tok: Option<[u8; 16]> = match j.stateless_reset_token_hex {
+        .Some(h) => {
+            let raw = decode_hex(h)?
+            if raw.len() != 16u64 {
+                fail veil.http.Error.ProtocolError
+            }
+            let arr = [0u8; 16]
+            for i in 0u64..16u64 {
+                arr[i] = raw[i]
+            }
+            .Some(arr)
+        },
+        .None => .None,
+    }
+    let grease_param: Option<(u64, Vec<u8>)> = match (j.grease_param_id, j.grease_param_hex) {
+        (.Some(gid), .Some(h)) => .Some((gid, decode_hex(h)?)),
+        (.None, .None) => .None,
+        _ => fail veil.http.Error.ProtocolError,
+    }
+    let version_info: Option<veil.quic.VersionInfo> = match j.version_info {
+        .Some(vi) => .Some(veil.quic.VersionInfo {
+            chosen_version: vi.chosen_version,
+            available_versions: vi.available_versions.clone(),
+        }),
+        .None => .None,
+    }
+    veil.quic.TransportParams {
+        original_dcid: cid_from_hex(j.original_dcid_hex)?,
+        initial_scid: cid_from_hex(j.initial_scid_hex)?,
+        retry_scid: cid_from_hex(j.retry_scid_hex)?,
+        stateless_reset_token: reset_tok,
+        max_idle_timeout_ms: j.max_idle_timeout_ms,
+        max_udp_payload_size: j.max_udp_payload_size,
+        initial_max_data: j.initial_max_data,
+        initial_max_stream_data_bidi_local: j.initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote: j.initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni: j.initial_max_stream_data_uni,
+        initial_max_streams_bidi: j.initial_max_streams_bidi,
+        initial_max_streams_uni: j.initial_max_streams_uni,
+        ack_delay_exponent: j.ack_delay_exponent,
+        max_ack_delay_ms: j.max_ack_delay_ms,
+        disable_active_migration: j.disable_active_migration,
+        active_connection_id_limit: j.active_connection_id_limit,
+        max_datagram_frame_size: j.max_datagram_frame_size,
+        grease_param: move grease_param,
+        param_order: j.param_order.clone(),
+        grease_quic_bit: j.grease_quic_bit,
+        version_info: move version_info,
+        min_ack_delay_us: j.min_ack_delay_us,
+    }
+}
+
+pub fn Profile.to_json(p: Profile) -> str {
+    let dto = ProfileJson {
+        name: p.name.clone(),
+        kind: kind_to_str(p.kind),
+        user_agent: p.user_agent.clone(),
+        accepts: p.accepts.clone(),
+        hints: p.hints.clone(),
+        send_priority_header: p.send_priority_header,
+        tls: tls_to_json(p.tls),
+        h2: h2_to_json(p.h2),
+        h3: h3_to_json(p.h3),
+        quic_tp: quic_tp_to_json(p.quic_tp),
+        captured: p.captured.clone(),
+    }
+    std.json.encode(dto)
+}
+
+pub fn Profile.from_json(text: str) -> Profile fails { veil.http.Error } {
+    let dto: ProfileJson = try {
+        std.json.decode(text)?
+    } catch {
+        _ => fail veil.http.Error.ProtocolError,
+    }
+    Profile {
+        name: move dto.name,
+        kind: kind_from_str(dto.kind)?,
+        user_agent: move dto.user_agent,
+        accepts: move dto.accepts,
+        hints: move dto.hints,
+        send_priority_header: dto.send_priority_header,
+        tls: tls_from_json(dto.tls)?,
+        h2: h2_from_json(dto.h2)?,
+        h3: h3_from_json(dto.h3)?,
+        quic_tp: quic_tp_from_json(dto.quic_tp)?,
+        captured: move dto.captured,
+    }
+}

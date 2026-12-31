@@ -1,0 +1,186 @@
+namespace veil.http
+
+pub const H2_HEADER_TABLE_SIZE: u16 = 1u16
+pub const H2_ENABLE_PUSH: u16 = 2u16
+pub const H2_MAX_CONCURRENT_STREAMS: u16 = 3u16
+pub const H2_INITIAL_WINDOW_SIZE: u16 = 4u16
+pub const H2_MAX_FRAME_SIZE: u16 = 5u16
+pub const H2_MAX_HEADER_LIST_SIZE: u16 = 6u16
+// 0x7 is reserved, not a negotiable HTTP/2 setting.
+pub const H2_RESERVED_SETTING: u16 = 7u16
+pub const H2_ENABLE_CONNECT_PROTOCOL: u16 = 8u16
+pub const H2_NO_RFC7540_PRIORITIES: u16 = 9u16
+
+@derive(Copy, Eq)
+pub struct H2Setting {
+    pub id: u16
+    pub value: u32
+}
+
+@derive(Copy, Eq)
+pub struct H2PrioritySpec {
+    pub exclusive: bool
+    pub stream_dep: u32
+    pub weight: u8
+}
+
+pub struct H2FingerprintSpec {
+    pub settings: Vec<H2Setting>
+    pub conn_window_update: u32
+    pub pseudo_order: [PseudoHeader; 4]
+    pub headers_priority: Option<H2PrioritySpec>
+    pub use_huffman: bool
+    pub initial_stream_id: u32 = 1u32
+    pub priorities: Vec<(u32, H2PrioritySpec)> = Vec.new()
+}
+
+pub struct H2ObservedFingerprint {
+    pub settings: Vec<H2Setting>
+    pub conn_window_update: u32
+    pub priorities: Vec<(u32, H2PrioritySpec)>
+    pub pseudo_order: Vec<PseudoHeader>
+    pub headers_priority: Option<H2PrioritySpec> = .None
+    pub use_huffman: bool = true
+    pub first_stream_id: u32 = 1u32
+}
+
+priv fn h2_setting(id: u16, value: u32) -> H2Setting { H2Setting { id, value } }
+
+priv fn h2_profile(settings: [H2Setting], window: u32, order: [PseudoHeader; 4]) -> H2FingerprintSpec {
+    H2FingerprintSpec {
+        settings: settings.to_vec(),
+        conn_window_update: window,
+        pseudo_order: order,
+        headers_priority: .None,
+        use_huffman: true,
+        initial_stream_id: 1u32,
+    }
+}
+
+/// Chrome HTTP/2 preset (`http2_options!(3)`, shared by Chrome 151/154/157).
+/// Source: `0x676e67/wreq-util` (`src/emulate/profile/chrome/http2.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`),
+/// verified byte-for-byte against live Google Chrome on macOS (`1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`).
+pub fn H2FingerprintSpec.chrome() -> H2FingerprintSpec {
+    let spec = h2_profile(
+        [
+            h2_setting(H2_HEADER_TABLE_SIZE, 65536u32),
+            h2_setting(H2_ENABLE_PUSH, 0u32),
+            h2_setting(H2_INITIAL_WINDOW_SIZE, 6291456u32),
+            h2_setting(H2_MAX_HEADER_LIST_SIZE, 262144u32),
+        ],
+        15663105u32,
+        [.Method, .Authority, .Scheme, .Path],
+    )
+    spec.headers_priority = .Some(H2PrioritySpec {
+        exclusive: true,
+        stream_dep: 0u32,
+        weight: 255u8,
+    })
+    spec
+}
+
+/// Safari HTTP/2 preset (`http2_options!(6)`, shared by Safari 26.4 / 26 / 27.3).
+/// Source: `0x676e67/wreq-util` (`src/emulate/profile/safari/http2.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn H2FingerprintSpec.safari() -> H2FingerprintSpec {
+    h2_profile(
+        [
+            h2_setting(H2_ENABLE_PUSH, 0u32),
+            h2_setting(H2_MAX_CONCURRENT_STREAMS, 100u32),
+            h2_setting(H2_INITIAL_WINDOW_SIZE, 2097152u32),
+            h2_setting(H2_NO_RFC7540_PRIORITIES, 1u32),
+        ],
+        10420225u32,
+        [.Method, .Scheme, .Authority, .Path],
+    )
+}
+
+/// Firefox HTTP/2 preset (`http2_options!(1)`, shared by Firefox 154/155/162; `initial_stream_id = 3`).
+/// Source: `0x676e67/wreq-util` (`src/emulate/profile/firefox/http2.rs`, commit `841010733d62ca064b256518385d93e44e4f1ade`).
+pub fn H2FingerprintSpec.firefox() -> H2FingerprintSpec {
+    let spec = h2_profile(
+        [
+            h2_setting(H2_HEADER_TABLE_SIZE, 65536u32),
+            h2_setting(H2_ENABLE_PUSH, 0u32),
+            h2_setting(H2_INITIAL_WINDOW_SIZE, 131072u32),
+            h2_setting(H2_MAX_FRAME_SIZE, 16384u32),
+        ],
+        12517377u32,
+        [.Method, .Path, .Authority, .Scheme],
+    )
+    spec.initial_stream_id = 3u32
+    spec.headers_priority = .Some(H2PrioritySpec {
+        exclusive: false,
+        stream_dep: 0u32,
+        weight: 41u8,
+    })
+    spec
+}
+
+priv fn h2_char(p: PseudoHeader) -> str {
+    match p {
+        .Method => "m",
+        .Authority => "a",
+        .Scheme => "s",
+        .Path => "p"
+    }
+}
+
+priv fn h2_akamai(settings: [H2Setting], window: u32, priorities: [(u32, H2PrioritySpec)], order: [PseudoHeader]) -> str {
+    let settings_text: Vec<str> = Vec.new()
+    for i in 0u64..settings.len() {
+        settings_text.push("${settings[i].id}:${settings[i].value}")
+    }
+    let priority_text: Vec<str> = Vec.new()
+    for i in 0u64..priorities.len() {
+        let (id, p) = priorities[i]
+        let ex = if p.exclusive { 1u8 } else { 0u8 }
+        priority_text.push("${id}:${ex}:${p.stream_dep}:${p.weight.to_u16() + 1u16}")
+    }
+    if priority_text.len() == 0u64 { priority_text.push("0") }
+    let letters: Vec<str> = Vec.new()
+    for i in 0u64..order.len() {
+        letters.push(h2_char(order[i]))
+    }
+    "${std.text.join(settings_text, ";")}|${window}|${std.text.join(priority_text, ",")}|${std.text.join(letters, ",")}"
+}
+
+pub fn H2FingerprintSpec.akamai_string(s: H2FingerprintSpec) -> str {
+    h2_akamai(s.settings.view_of(), s.conn_window_update, s.priorities.view_of(), s.pseudo_order)
+}
+
+pub fn H2ObservedFingerprint.akamai_string(s: H2ObservedFingerprint) -> str {
+    h2_akamai(s.settings.view_of(), s.conn_window_update, s.priorities.view_of(), s.pseudo_order.view_of())
+}
+
+pub fn H2ObservedFingerprint.to_spec(s: H2ObservedFingerprint) -> H2FingerprintSpec {
+    let order: [PseudoHeader; 4] = [.Method, .Authority, .Scheme, .Path]
+    let n = 0u64
+    for i in 0u64..s.pseudo_order.len() {
+        if n < 4u64 {
+            order[n] = s.pseudo_order[i]
+            n += 1u64
+        }
+    }
+    let defaults: [PseudoHeader; 4] = [.Method, .Authority, .Scheme, .Path]
+    for i in 0u64..4u64 {
+        let found = false
+        for j in 0u64..n {
+            if order[j] == defaults[i] {
+                found = true
+            }
+        }
+        if !found && n < 4u64 {
+            order[n] = defaults[i]
+            n += 1u64
+        }
+    }
+    H2FingerprintSpec {
+        settings: s.settings.clone(),
+        conn_window_update: s.conn_window_update,
+        pseudo_order: order,
+        headers_priority: s.headers_priority,
+        use_huffman: s.use_huffman,
+        initial_stream_id: if s.first_stream_id >= 1u32 && s.first_stream_id % 2u32 == 1u32 { s.first_stream_id } else { 1u32 },
+        priorities: s.priorities.clone(),
+    }
+}

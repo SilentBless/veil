@@ -1,0 +1,32 @@
+namespace veil.quic
+
+/// RFC 9000 Section 16 62-bit variable-length integer maximum (`2^62 - 1`).
+pub const VARINT_MAX: u64 = octet.VARINT62_MAX
+
+pub fn varint_len(v: u64) -> u64 fails { Error } {
+    match octet.Varint62.size(v) {
+        .Ok(n) => n,
+        .Err(_) => fail Error.Transport { kind: .FrameEncodingError },
+    }
+}
+
+pub fn write_varint(v: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let buf = [0u8; 8]
+    let n = match octet.Varint62.write(mut buf, v) {
+        .Ok(w) => w,
+        .Err(_) => fail Error.Transport { kind: .FrameEncodingError },
+    }
+    out.push_bytes(buf[0u64..n])
+    n
+}
+
+pub fn read_varint(src: [u8], at: u64) -> (u64, u64) fails { Error } {
+    if at >= src.len() {
+        fail Error.NeedMore
+    }
+    match octet.Varint62.read(src[at..]) {
+        .Ok((v, w)) => (v, at + w),
+        .Err(.NeedMore { at: _, missing: _ }) => fail Error.NeedMore,
+        .Err(_) => fail Error.Transport { kind: .FrameEncodingError },
+    }
+}

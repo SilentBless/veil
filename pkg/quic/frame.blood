@@ -1,0 +1,549 @@
+namespace veil.quic
+
+@derive(Copy, Eq)
+pub struct AckRange {
+    pub smallest: u64
+    pub largest: u64
+}
+
+pub enum Frame {
+    Padding { count: u64 }
+    Ping
+    Ack { largest_acked: u64, ack_delay: u64, ranges: Vec<AckRange>, ecn: Option<(u64, u64, u64)> }
+    ResetStream { stream_id: u64, app_error: u64, final_size: u64 }
+    StopSending { stream_id: u64, app_error: u64 }
+    Crypto { offset: u64, data: Vec<u8> }
+    NewToken { token: Vec<u8> }
+    Stream { stream_id: u64, offset: u64, fin: bool, data: Vec<u8> }
+    MaxData { max_data: u64 }
+    MaxStreamData { stream_id: u64, max_data: u64 }
+    MaxStreams { bidi: bool, max_streams: u64 }
+    DataBlocked { limit: u64 }
+    StreamDataBlocked { stream_id: u64, limit: u64 }
+    StreamsBlocked { bidi: bool, limit: u64 }
+    NewConnectionId { seq: u64, retire_prior_to: u64, cid: ConnectionId, reset_token: [u8; 16] }
+    RetireConnectionId { seq: u64 }
+    PathChallenge { data: [u8; 8] }
+    PathResponse { data: [u8; 8] }
+    ConnectionClose { is_app: bool, error_code: u64, frame_type: u64, reason: Vec<u8> }
+    HandshakeDone
+}
+
+@derive(octet.Layout)
+priv service ResetStreamWire {
+    fn stream_id() -> octet.Varint62
+    fn app_error() -> octet.Varint62
+    fn final_size() -> octet.Varint62
+}
+
+@derive(octet.Layout)
+priv service StopSendingWire {
+    fn stream_id() -> octet.Varint62
+    fn app_error() -> octet.Varint62
+}
+
+@derive(octet.Layout)
+priv service CryptoFrameWire {
+    fn offset() -> octet.Varint62
+    @octet.length_of(data) fn len() -> octet.Varint62
+    fn data() -> [u8]
+}
+
+@derive(octet.Layout)
+priv service NewTokenWire {
+    @octet.length_of(token, min: 1) fn len() -> octet.Varint62
+    fn token() -> [u8]
+}
+
+@derive(octet.Layout)
+priv service MaxStreamDataWire {
+    fn stream_id() -> octet.Varint62
+    fn max_data() -> octet.Varint62
+}
+
+@derive(octet.Layout)
+priv service StreamDataBlockedWire {
+    fn stream_id() -> octet.Varint62
+    fn limit() -> octet.Varint62
+}
+
+@derive(octet.Layout)
+priv service NewConnectionIdWire {
+    fn seq() -> octet.Varint62
+    fn retire_prior_to() -> octet.Varint62
+    @octet.length_of(cid, min: 1, limit: 20) fn cid_len() -> u8
+    fn cid() -> [u8]
+    fn reset_token() -> [u8; 16]
+}
+
+@derive(octet.Layout)
+priv service TransportCloseWire {
+    fn error_code() -> octet.Varint62
+    fn frame_type() -> octet.Varint62
+    @octet.length_of(reason) fn reason_len() -> octet.Varint62
+    fn reason() -> [u8]
+}
+
+@derive(octet.Layout)
+priv service AppCloseWire {
+    fn error_code() -> octet.Varint62
+    @octet.length_of(reason) fn reason_len() -> octet.Varint62
+    fn reason() -> [u8]
+}
+
+priv fn frame_uint(mut cur: octet.Cursor) -> u64 fails { Error } {
+    try { cur.decode(octet.Varint62.decode)? } catch {
+        _ => fail Error.Transport { kind: .FrameEncodingError },
+    }
+}
+
+priv fn frame_bytes(mut cur: octet.Cursor, n: u64) -> [u8] from { cur } fails { Error } {
+    try { cur.take(n)? } catch {
+        _ => fail Error.Transport { kind: .FrameEncodingError },
+    }
+}
+
+priv fn put_frame_uint(value: u64, mut out: Vec<u8>) -> () fails { Error } {
+    let _ = write_varint(value, mut out)?
+}
+
+pub fn Frame.is_ack_eliciting(f: Frame) -> bool {
+    match f {
+        .Padding { .. } => false,
+        .Ack { .. } => false,
+        .ConnectionClose { .. } => false,
+        _ => true,
+    }
+}
+
+pub fn encode_frame(f: Frame, mut out: Vec<u8>) -> () fails { Error } {
+    match f {
+        .Padding { count } => {
+            if count == 0u64 {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            for _ in 0u64..count {
+                out.push(0u8)
+            }
+        },
+        .Ping => {
+            out.push(1u8)
+        },
+        .Ack { largest_acked, ack_delay, ranges, ecn } => {
+            if ranges.len() == 0u64 || ranges[0].largest != largest_acked {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            out.push(if ecn is .Some(_) { 3u8 } else { 2u8 })
+            put_frame_uint(largest_acked, mut out)?
+            put_frame_uint(ack_delay, mut out)?
+            put_frame_uint(ranges.len() - 1u64, mut out)?
+            for i in 0u64..ranges.len() {
+                let r = ranges[i]
+                if r.smallest > r.largest {
+                    fail Error.Transport { kind: .FrameEncodingError }
+                }
+                if i != 0u64 {
+                    let prev = ranges[i - 1u64].smallest
+                    if prev < 2u64 || r.largest > prev - 2u64 {
+                        fail Error.Transport { kind: .FrameEncodingError }
+                    }
+                    put_frame_uint(prev - r.largest - 2u64, mut out)?
+                }
+                put_frame_uint(r.largest - r.smallest, mut out)?
+            }
+            match ecn {
+                .Some((a, b, c)) => {
+                    put_frame_uint(a, mut out)?
+                    put_frame_uint(b, mut out)?
+                    put_frame_uint(c, mut out)?
+                },
+                .None => {},
+            }
+        },
+        .ResetStream { stream_id, app_error, final_size } => {
+            out.push(4u8)
+            let _ = try {
+                ResetStreamWire.append(
+                    mut out,
+                    stream_id: stream_id,
+                    app_error: app_error,
+                    final_size: final_size,
+                )?
+            } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+        },
+        .StopSending { stream_id, app_error } => {
+            out.push(5u8)
+            let _ = try {
+                StopSendingWire.append(mut out, stream_id: stream_id, app_error: app_error)?
+            } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+        },
+        .Crypto { offset, data } => {
+            if offset > VARINT_MAX || data.len() > VARINT_MAX - offset {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            out.push(6u8)
+            let _ = try {
+                CryptoFrameWire.append(mut out, offset: offset, data: data.view_of())?
+            } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+        },
+        .NewToken { token } => {
+            if token.len() == 0u64 {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            out.push(7u8)
+            let _ = try {
+                NewTokenWire.append(mut out, token: token.view_of())?
+            } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+        },
+        .Stream { stream_id, offset, fin, data } => {
+            if offset > VARINT_MAX || data.len() > VARINT_MAX - offset {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            let flags = 10u8
+                | (if offset != 0u64 { 4u8 } else { 0u8 })
+                | (if fin { 1u8 } else { 0u8 })
+            out.push(flags)
+            put_frame_uint(stream_id, mut out)?
+            if offset != 0u64 {
+                put_frame_uint(offset, mut out)?
+            }
+            put_frame_uint(data.len(), mut out)?
+            out.push_bytes(data.view_of())
+        },
+        .MaxData { max_data } => {
+            out.push(16u8)
+            put_frame_uint(max_data, mut out)?
+        },
+        .MaxStreamData { stream_id, max_data } => {
+            out.push(17u8)
+            let _ = try {
+                MaxStreamDataWire.append(mut out, stream_id: stream_id, max_data: max_data)?
+            } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+        },
+        .MaxStreams { bidi, max_streams } => {
+            if max_streams > (1u64 << 60) {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            out.push(if bidi { 18u8 } else { 19u8 })
+            put_frame_uint(max_streams, mut out)?
+        },
+        .DataBlocked { limit } => {
+            out.push(20u8)
+            put_frame_uint(limit, mut out)?
+        },
+        .StreamDataBlocked { stream_id, limit } => {
+            out.push(21u8)
+            let _ = try {
+                StreamDataBlockedWire.append(mut out, stream_id: stream_id, limit: limit)?
+            } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+        },
+        .StreamsBlocked { bidi, limit } => {
+            if limit > (1u64 << 60) {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            out.push(if bidi { 22u8 } else { 23u8 })
+            put_frame_uint(limit, mut out)?
+        },
+        .NewConnectionId { seq, retire_prior_to, cid, reset_token } => {
+            if cid.len == 0u8 || cid.len.to_u64() > MAX_CID_LEN || retire_prior_to > seq {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            out.push(24u8)
+            let _ = try {
+                NewConnectionIdWire.append(
+                    mut out,
+                    seq: seq,
+                    retire_prior_to: retire_prior_to,
+                    cid: cid.as_slice(),
+                    reset_token: reset_token,
+                )?
+            } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+        },
+        .RetireConnectionId { seq } => {
+            out.push(25u8)
+            put_frame_uint(seq, mut out)?
+        },
+        .PathChallenge { data } => {
+            out.push(26u8)
+            out.push_bytes(data)
+        },
+        .PathResponse { data } => {
+            out.push(27u8)
+            out.push_bytes(data)
+        },
+        .ConnectionClose { is_app, error_code, frame_type, reason } => {
+            if is_app {
+                out.push(29u8)
+                let _ = try {
+                    AppCloseWire.append(mut out, error_code: error_code, reason: reason.view_of())?
+                } catch {
+                    _ => fail Error.Transport { kind: .FrameEncodingError },
+                }
+            } else {
+                out.push(28u8)
+                let _ = try {
+                    TransportCloseWire.append(
+                        mut out,
+                        error_code: error_code,
+                        frame_type: frame_type,
+                        reason: reason.view_of(),
+                    )?
+                } catch {
+                    _ => fail Error.Transport { kind: .FrameEncodingError },
+                }
+            }
+        },
+        .HandshakeDone => {
+            out.push(30u8)
+        },
+    }
+}
+
+pub fn decode_frames(payload: [u8], pkt_level: veil.tls.EncryptionLevel) -> Vec<Frame> fails { Error } {
+    if payload.len() == 0u64 {
+        fail Error.Transport { kind: .ProtocolViolation }
+    }
+    let frames: Vec<Frame> = Vec.new()
+    let cur = octet.Cursor.new(payload)
+    while !cur.is_empty() {
+        let tag_slice = frame_bytes(mut cur, 1u64)?
+        let t = tag_slice[0].to_u64()
+        if t > 30u64 {
+            fail Error.Transport { kind: .FrameEncodingError }
+        }
+        if pkt_level != .Application && t > 3u64 && t != 6u64 && t != 28u64 {
+            fail Error.Transport { kind: .ProtocolViolation }
+        }
+        if t == 0u64 {
+            let count = 1u64
+            let rest = cur.rest()
+            let extra = 0u64
+            while extra < rest.len() && rest[extra] == 0u8 {
+                extra += 1u64
+            }
+            if extra > 0u64 {
+                try { cur.skip(extra)? } catch {
+                    _ => fail Error.Transport { kind: .FrameEncodingError },
+                }
+                count += extra
+            }
+            frames.push(.Padding { count })
+        } else if t == 1u64 {
+            frames.push(.Ping)
+        } else if t >= 2u64 && t < 4u64 {
+            let largest_acked = frame_uint(mut cur)?
+            let ack_delay = frame_uint(mut cur)?
+            let count = frame_uint(mut cur)?
+            let ranges: Vec<AckRange> = Vec.new()
+            let high = largest_acked
+            for i in 0u64..(count + 1u64) {
+                if i != 0u64 {
+                    let gap = frame_uint(mut cur)?
+                    if high < gap + 2u64 {
+                        fail Error.Transport { kind: .FrameEncodingError }
+                    }
+                    high -= gap + 2u64
+                }
+                let length = frame_uint(mut cur)?
+                if length > high {
+                    fail Error.Transport { kind: .FrameEncodingError }
+                }
+                ranges.push(AckRange { smallest: high - length, largest: high })
+                high -= length
+            }
+            let ecn: Option<(u64, u64, u64)> = if t == 3u64 {
+                let a = frame_uint(mut cur)?
+                let b = frame_uint(mut cur)?
+                let c = frame_uint(mut cur)?
+                .Some((a, b, c))
+            } else {
+                .None
+            }
+            frames.push(.Ack { largest_acked, ack_delay, ranges, ecn })
+        } else if t == 4u64 {
+            let pos = 0u64
+            let w = try { ResetStreamWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let stream_id = w.stream_id()
+            let app_error = w.app_error()
+            let final_size = w.final_size()
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.ResetStream { stream_id, app_error, final_size })
+        } else if t == 5u64 {
+            let pos = 0u64
+            let w = try { StopSendingWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let stream_id = w.stream_id()
+            let app_error = w.app_error()
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.StopSending { stream_id, app_error })
+        } else if t == 6u64 {
+            let pos = 0u64
+            let w = try { CryptoFrameWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let offset = w.offset()
+            let data = w.data().to_vec()
+            if data.len() > VARINT_MAX - offset {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.Crypto { offset, data })
+        } else if t == 7u64 {
+            let pos = 0u64
+            let w = try { NewTokenWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let token = w.token().to_vec()
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.NewToken { token })
+        } else if t >= 8u64 && t < 16u64 {
+            let stream_id = frame_uint(mut cur)?
+            let offset = if (t & 4u64) != 0u64 {
+                frame_uint(mut cur)?
+            } else {
+                0u64
+            }
+            let n = if (t & 2u64) != 0u64 {
+                frame_uint(mut cur)?
+            } else {
+                cur.remaining()
+            }
+            if n > VARINT_MAX - offset {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            let fin = (t & 1u64) != 0u64
+            let data = frame_bytes(mut cur, n)?.to_vec()
+            frames.push(.Stream { stream_id, offset, fin, data })
+        } else if t == 16u64 {
+            let max_data = frame_uint(mut cur)?
+            frames.push(.MaxData { max_data })
+        } else if t == 17u64 {
+            let pos = 0u64
+            let w = try { MaxStreamDataWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let stream_id = w.stream_id()
+            let max_data = w.max_data()
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.MaxStreamData { stream_id, max_data })
+        } else if t >= 18u64 && t < 20u64 {
+            let bidi = t == 18u64
+            let max_streams = frame_uint(mut cur)?
+            if max_streams > (1u64 << 60) {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            frames.push(.MaxStreams { bidi, max_streams })
+        } else if t == 20u64 {
+            let limit = frame_uint(mut cur)?
+            frames.push(.DataBlocked { limit })
+        } else if t == 21u64 {
+            let pos = 0u64
+            let w = try { StreamDataBlockedWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let stream_id = w.stream_id()
+            let limit = w.limit()
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.StreamDataBlocked { stream_id, limit })
+        } else if t >= 22u64 && t < 24u64 {
+            let bidi = t == 22u64
+            let limit = frame_uint(mut cur)?
+            if limit > (1u64 << 60) {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            frames.push(.StreamsBlocked { bidi, limit })
+        } else if t == 24u64 {
+            let pos = 0u64
+            let w = try { NewConnectionIdWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let seq = w.seq()
+            let retire_prior_to = w.retire_prior_to()
+            if retire_prior_to > seq {
+                fail Error.Transport { kind: .FrameEncodingError }
+            }
+            let cid = ConnectionId.from_slice(w.cid())?
+            let tok_slice = w.reset_token()
+            let reset_token = [0u8; 16]
+            for j in 0u64..16u64 {
+                reset_token[j] = tok_slice[j]
+            }
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.NewConnectionId { seq, retire_prior_to, cid, reset_token })
+        } else if t == 25u64 {
+            let seq = frame_uint(mut cur)?
+            frames.push(.RetireConnectionId { seq })
+        } else if t == 26u64 {
+            let raw = frame_bytes(mut cur, 8u64)?
+            let data = [0u8; 8]
+            for j in 0u64..8u64 {
+                data[j] = raw[j]
+            }
+            frames.push(.PathChallenge { data })
+        } else if t == 27u64 {
+            let raw = frame_bytes(mut cur, 8u64)?
+            let data = [0u8; 8]
+            for j in 0u64..8u64 {
+                data[j] = raw[j]
+            }
+            frames.push(.PathResponse { data })
+        } else if t == 28u64 {
+            let pos = 0u64
+            let w = try { TransportCloseWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let error_code = w.error_code()
+            let frame_type = w.frame_type()
+            let reason = w.reason().to_vec()
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.ConnectionClose { is_app: false, error_code, frame_type, reason })
+        } else if t == 29u64 {
+            let pos = 0u64
+            let w = try { AppCloseWire.read_at(cur.rest(), mut pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            let error_code = w.error_code()
+            let reason = w.reason().to_vec()
+            try { cur.skip(pos)? } catch {
+                _ => fail Error.Transport { kind: .FrameEncodingError },
+            }
+            frames.push(.ConnectionClose { is_app: true, error_code, frame_type: 0u64, reason })
+        } else if t == 30u64 {
+            frames.push(.HandshakeDone)
+        }
+    }
+    frames
+}

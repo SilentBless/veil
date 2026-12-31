@@ -1,0 +1,136 @@
+namespace veil.inception
+
+priv const DEFAULT_LISTEN_PORT: u16 = 8443u16
+priv const POLL_STEP_TIMEOUT_NS: u64 = 250000000u64
+priv const ONCE_DRAIN_GRACE_NS: u64 = 500000000u64
+priv const USAGE: str = "Usage: profile-inception [--listen IP:PORT] [--name NAME] [--out PROFILE.json] [--export-cert CERT.pem] [--once]\nDefaults: 127.0.0.1:8443, profile name captured-browser.\n"
+
+priv struct CliOptions {
+    addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(DEFAULT_LISTEN_PORT)
+    name: str = "captured-browser"
+    out: Option<str> = .None
+    cert: Option<str> = .None
+    once: bool = false
+}
+
+priv fn parse_cli_options(args: [str]) -> Option<CliOptions> fails { veil.Error } {
+    let opt = CliOptions {}
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1u64
+        if flag == "--help" || flag == "-h" {
+            return .None
+        }
+        if flag == "--once" {
+            opt.once = true
+            continue
+        }
+        if i >= args.len() {
+            fail veil.Error.io("missing value for ${flag}")
+        }
+        let value = args[i]
+        i += 1u64
+        if flag == "--listen" {
+            opt.addr = try {
+                std.sys.SocketAddr.parse(value)?
+            } catch {
+                _ => fail veil.Error.io("--listen requires IP:PORT or [IPv6]:PORT"),
+            }
+        } else if flag == "--name" {
+            opt.name = value.clone()
+        } else if flag == "--out" {
+            opt.out = .Some(value.clone())
+        } else if flag == "--export-cert" {
+            opt.cert = .Some(value.clone())
+        } else {
+            fail veil.Error.io("unknown option: ${flag}")
+        }
+    }
+    if opt.out is .Some(_) && opt.out == opt.cert {
+        fail veil.Error.io("--out and --export-cert paths must differ")
+    }
+    .Some(move opt)
+}
+
+priv fn run_server(
+    opt: CliOptions,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { veil.Error } {
+    let cfg = InceptionConfig.ephemeral_localhost(opt.addr.port(), opt.name)?
+    cfg.bind_addr = opt.addr
+    let srv = InceptionServer.bind(cfg)?
+    try {
+        if opt.cert is .Some(cert_path) {
+            let pem = cfg.cert_pem()?
+            try {
+                std.sys.Fs.write_atomic(cert_path, pem.view_of())?
+            } catch {
+                _ => fail veil.Error.io("cannot write certificate PEM"),
+            }
+        }
+        let bound_text = opt.addr.with_port(srv.local_port()).text()
+        std.sys.Stdio.eprintln("Profile-Inception listening on https://${bound_text}/")
+
+        let written_rev = 0u64
+        let exit_deadline: Option<u64> = .None
+        loop {
+            let now = veil.mono_now_ns()
+            let wait_ns = POLL_STEP_TIMEOUT_NS
+            if exit_deadline is .Some(stop_at) {
+                if now >= stop_at {
+                    break
+                }
+                if stop_at - now < wait_ns {
+                    wait_ns = stop_at - now
+                }
+            }
+            srv.step(wait_ns)?
+            if written_rev != srv.capture_revision() && srv.is_complete() {
+                let report = srv.report()
+                if opt.out is .Some(out_path) {
+                    let json_bytes = std.bytes.of_str(report.profile.to_json())
+                    try {
+                        std.sys.Fs.write_atomic(out_path, json_bytes.view_of())?
+                    } catch {
+                        _ => fail veil.Error.io("cannot write captured profile JSON"),
+                    }
+                }
+                written_rev = srv.capture_revision()
+                if opt.once && exit_deadline is .None {
+                    let ja4 = report.profile.captured.ja4 ?? "not observed"
+                    let h2 = report.akamai_h2 ?? "not observed"
+                    std.sys.Stdio.eprintln("Captured JA4: ${ja4}\nCaptured Akamai H2: ${h2}")
+                    exit_deadline = .Some(veil.mono_now_ns() + ONCE_DRAIN_GRACE_NS)
+                }
+            }
+        }
+    } catch {
+        err => {
+            srv.close()
+            fail err
+        },
+    }
+    srv.close()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        match parse_cli_options(args.view_of())? {
+            .Some(opt) => run_server(opt)?,
+            .None => {
+                try {
+                    std.sys.Stdio.write_out(USAGE)?
+                } catch {
+                    _ => fail veil.Error.io("cannot write usage"),
+                }
+            },
+        }
+        0u8
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln(err.message)
+            1u8
+        },
+    }
+}

@@ -1,0 +1,178 @@
+namespace tests.inception
+
+priv fn is_stopped(flag: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(flag) { mut stopped =>
+        stopped
+    }
+}
+
+priv fn mark_stopped(flag: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.with_mutex(flag) { mut stopped =>
+        stopped = true
+    }
+}
+
+priv fn publish_port(slot: std.sync.Shared<std.sync.Mutex<Option<u16>>>, port: u16) {
+    std.sync.Shared.with_mutex(slot) { mut p =>
+        p = .Some(port)
+    }
+}
+
+priv fn wait_for_port(
+    slot: std.sync.Shared<std.sync.Mutex<Option<u16>>>,
+    deadline_ns: u64,
+) -> u16 needs { std.sys.Clock } fails { veil.Error } {
+    loop {
+        let found = std.sync.Shared.with_mutex(slot) { mut p =>
+            p
+        }
+        if found is .Some(port) {
+            return port
+        }
+        if veil.mono_now_ns() >= deadline_ns {
+            fail veil.Error.timeout()
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn run_inception_server(
+    cfg: veil.inception.InceptionConfig,
+    port_slot: std.sync.Shared<std.sync.Mutex<Option<u16>>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    deadline_ns: u64,
+) -> (bool, veil.inception.CapturedReport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { veil.Error } {
+    let srv = veil.inception.InceptionServer.bind(cfg)?
+    defer {
+        srv.close()
+    }
+    publish_port(port_slot, srv.local_port())
+    while !is_stopped(stop_flag) {
+        if veil.mono_now_ns() >= deadline_ns {
+            fail veil.Error.timeout()
+        }
+        srv.step(5000000u64)?
+    }
+    let complete = srv.is_complete()
+    let rep = srv.report()
+    (complete, move rep)
+}
+
+test "InceptionServer captures Chrome 157 TLS1.3+H2 and QUIC+H3 fingerprints and round-trips profile JSON" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = veil.inception.InceptionConfig.ephemeral_localhost(0u16, "chrome157-inception-test")?
+        let roots = veil.pki.TrustStore.new()
+        roots.add_der(cfg.cert_chain[0].view_of())?
+
+        let port_slot = std.sync.Shared.new_mutex(Option<u16>.None)
+        defer {
+            std.sync.Shared.release_mutex(move port_slot)
+        }
+        let stop = std.sync.Shared.new_mutex(false)
+        defer {
+            std.sync.Shared.release_mutex(move stop)
+        }
+        let deadline_ns = veil.mono_now_ns() + veil.DEFAULT_TIMEOUT_NS
+
+        let client = veil.Client.with_roots(veil.browser.Profile.chrome157(), roots)
+        defer {
+            client.close()
+        }
+
+        let captured_complete = false
+        let report_out: Option<veil.inception.CapturedReport> = .None
+        let exported_json = ""
+
+        scope {
+            let server_task = fork {
+                run_inception_server(cfg, port_slot, stop, deadline_ns)?
+            }
+
+            let client_res = try {
+                let port = wait_for_port(port_slot, deadline_ns)?
+                let base = "https://localhost:${port}"
+
+                let tab = client.tab()
+                defer {
+                    tab.close()
+                }
+
+                // 1. Document navigation over TCP + TLS 1.3 + HTTP/2
+                let nav_resp = tab.navigate("${base}/")?
+                assert nav_resp.is_ok()
+                assert nav_resp.version == .Http2
+                assert nav_resp.text()?.contains("/probe/subresource.js")
+                assert nav_resp.header("cache-control") == .Some("no-store")
+                assert nav_resp.header("accept-ch") is .Some(_)
+                assert nav_resp.header("alt-svc") is .Some(_)
+
+                // 2. Subresource script fetch upgrades via Alt-Svc to UDP + QUIC + HTTP/3
+                let sub_req = veil.Request.get("${base}/probe/subresource.js").intent(.SubresourceScript)
+                let sub_resp = tab.send(sub_req)?
+                assert sub_resp.is_ok()
+                assert sub_resp.version == .Http3
+                assert sub_resp.text()?.contains("/probe/xhr")
+
+                // 3. XHR fetch over HTTP/3
+                let xhr_resp = tab.get("${base}/probe/xhr")?
+                assert xhr_resp.is_ok()
+                assert xhr_resp.version == .Http3
+                assert xhr_resp.text()? == "{\"ok\":true}"
+
+                // 4. Export multi-kilobyte captured profile JSON over HTTP/3
+                let prof_resp = tab.get("${base}/probe/profile.json")?
+                assert prof_resp.is_ok()
+                assert prof_resp.version == .Http3
+                exported_json = prof_resp.text()?
+            }
+
+            mark_stopped(stop)
+            let server_res = server_task.join()
+            client_res?
+            let (complete, rep) = server_res?
+            captured_complete = complete
+            report_out = .Some(move rep)
+        }
+
+        assert captured_complete
+        let .Some(report) = move report_out else {
+            fail veil.Error.io("missing captured report")
+        }
+
+        // Exact byte-for-byte match with live macOS Google Chrome TCP TLS 1.3 + H2 and UDP QUIC v1 + H3 captures!
+        assert report.ja4 == .Some("t13d1517h2_8daaf6152771_cb7bf5808d99")
+        assert report.quic_ja4 == .Some("q13d0312h3_55b375c5d22e_178839b6cec1")
+        assert report.akamai_h2 == .Some("1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p")
+
+        let .Some(h3_obs) = report.h3_obs else {
+            fail veil.Error.io("missing H3 observed fingerprint")
+        }
+        assert h3_obs.saw_grease_uni_stream
+
+        let .Some(nav_hdrs) = report.nav_headers else {
+            fail veil.Error.io("missing navigation headers")
+        }
+        let .Some(sub_hdrs) = report.subresource_headers else {
+            fail veil.Error.io("missing subresource headers")
+        }
+        let .Some(fetch_hdrs) = report.fetch_headers else {
+            fail veil.Error.io("missing fetch headers")
+        }
+        assert !nav_hdrs.contains("sec-ch-ua-arch")
+        assert sub_hdrs.contains("sec-ch-ua-arch")
+        assert fetch_hdrs.contains("sec-ch-ua-arch")
+
+        let profile_json = report.profile.to_json()
+        assert profile_json == exported_json
+        let roundtripped = veil.browser.Profile.from_json(profile_json)?
+        assert roundtripped.name == "chrome157-inception-test"
+        assert roundtripped.to_json() == profile_json
+    }
+}

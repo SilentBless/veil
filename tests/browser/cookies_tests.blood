@@ -1,0 +1,97 @@
+namespace tests.browser
+
+test "rfc6265bis cookie jar enforces host prefix, secure prefix, samesite, and domain boundaries" {
+    let jar = veil.browser.CookieJar.new()
+    let https_app = veil.http.Url.parse("https://app.example.com/dashboard/settings")?
+    let http_app = veil.http.Url.parse("http://app.example.com/dashboard")?
+
+    // Valid __Host- cookie (Secure + Path=/ + no Domain)
+    assert(jar.ingest_set_cookie(https_app, "__Host-sid=secret123; Secure; Path=/; HttpOnly; SameSite=Strict", 1000i64))
+    // Forged __Host- cookie with Domain attribute MUST be rejected
+    assert(!jar.ingest_set_cookie(https_app, "__Host-bad=1; Secure; Domain=example.com; Path=/", 1000i64))
+    // Forged __Host- cookie over plain HTTP MUST be rejected
+    assert(!jar.ingest_set_cookie(http_app, "__Host-bad2=1; Secure; Path=/", 1000i64))
+    // Forged __Host- cookie with non-root Path MUST be rejected
+    assert(!jar.ingest_set_cookie(https_app, "__Host-bad3=1; Secure; Path=/dashboard", 1000i64))
+    // Forged __Secure- cookie over plain HTTP or without Secure MUST be rejected
+    assert(!jar.ingest_set_cookie(http_app, "__Secure-bad=1; Secure; Path=/", 1000i64))
+    assert(!jar.ingest_set_cookie(https_app, "__Secure-bad2=1; Path=/", 1000i64))
+    assert(jar.ingest_set_cookie(https_app, "__Secure-ok=yes; Secure; Path=/", 1000i64))
+    // Cross-domain and public-suffix Domain attributes MUST be rejected
+    assert(!jar.ingest_set_cookie(https_app, "leak=1; Domain=evil.com; Path=/", 1000i64))
+    assert(!jar.ingest_set_cookie(https_app, "tld=1; Domain=com; Path=/", 1000i64))
+    // SameSite=None without Secure MUST be rejected
+    assert(!jar.ingest_set_cookie(https_app, "trk=1; SameSite=None; Path=/", 1000i64))
+    // Valid parent-domain Lax cookie with Max-Age=60
+    assert(jar.ingest_set_cookie(https_app, "theme=dark; Domain=example.com; Path=/; Max-Age=60; SameSite=Lax", 1000i64))
+
+    let same_orig = Option.Some(https_app.origin())
+    let hdr1 = jar.cookie_header_for(https_app, same_orig, .SameOriginFetch, 1010i64)
+    assert(hdr1 == Option.Some("__Host-sid=secret123; __Secure-ok=yes; theme=dark"))
+
+    // Cross-site XHR omits Strict and Lax cookies
+    let attacker = veil.http.Url.parse("https://attacker.test/evil")?
+    let hdr_xsite_xhr = jar.cookie_header_for(https_app, Option.Some(attacker.origin()), .CrossOriginFetch, 1010i64)
+    assert(hdr_xsite_xhr == Option.None)
+
+    // Cross-site top-level navigation sends Lax cookies but withholds Strict cookies
+    let hdr_xsite_nav = jar.cookie_header_for(https_app, Option.Some(attacker.origin()), .Navigate, 1010i64)
+    assert(hdr_xsite_nav == Option.Some("__Secure-ok=yes; theme=dark"))
+
+    // After Max-Age expires (t = 1061), `theme` disappears and purge_expired removes it
+    let hdr_after_exp = jar.cookie_header_for(https_app, same_orig, .SameOriginFetch, 1061i64)
+    assert(hdr_after_exp == Option.Some("__Host-sid=secret123; __Secure-ok=yes"))
+    jar.purge_expired(1061i64)
+    assert(jar.items.len() == 2u64)
+}
+
+test "cookie jar ergonomic helpers and JSON round-trip work end to end" {
+    let jar = veil.browser.CookieJar.new()
+    let app = veil.http.Url.parse("https://sub.example.org/app/home")?
+    let other_sub = veil.http.Url.parse("https://api.example.org/v1")?
+
+    let scope = veil.browser.CookieScope { domain: "example.org", path: "/" }
+    jar.set(scope, "org_tok", "abc")?
+    jar.set_for_url(app, "host_tok", "xyz")?
+
+    assert(jar.get(app, "org_tok", 100i64) == Option.Some("abc"))
+    assert(jar.get(app, "host_tok", 100i64) == Option.Some("xyz"))
+    assert(jar.get(other_sub, "org_tok", 100i64) == Option.Some("abc"))
+    assert(jar.get(other_sub, "host_tok", 100i64) == Option.None)
+
+    // Rejects injection / invalid inputs
+    let bad_semi: Result<(), veil.http.Error> = try {
+        jar.set(scope, "a;b", "val")?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(bad_semi == .Err(.HeaderInjection))
+
+    let bad_empty: Result<(), veil.http.Error> = try {
+        jar.set(scope, "", "val")?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert(bad_empty == .Err(.MalformedHeader))
+
+    // JSON round-trip preserves all cookies and metadata
+    let json = jar.to_json()
+    let restored = veil.browser.CookieJar.from_json(json)?
+    assert(restored.to_json() == json)
+    assert(restored.get(app, "org_tok", 100i64) == Option.Some("abc"))
+    assert(restored.get(app, "host_tok", 100i64) == Option.Some("xyz"))
+
+    // Context.with_cookies wires the restored jar directly into prepared requests
+    let ctx = veil.browser.Context.with_cookies(veil.browser.Profile.chrome(), restored)
+    let req = ctx.prepare_request(.Get, app, .Navigate, .User, veil.http.Headers.new(), .Multiplexed, 100i64)?
+    assert(req.headers.get("cookie") == Option.Some("org_tok=abc; host_tok=xyz"))
+
+    jar.remove_exact("org_tok", "example.org", "/")
+    assert(jar.get(app, "org_tok", 100i64) == Option.None)
+    assert(jar.items.len() == 1u64)
+
+    jar.clear()
+    assert(jar.items.len() == 0u64)
+}

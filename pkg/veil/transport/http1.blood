@@ -1,0 +1,69 @@
+namespace veil
+
+pub struct Http1Transport {
+    pub key: str
+    pub ch: TcpChannel
+    pub reusable: bool = true
+}
+
+pub fn Http1Transport.close(mut t: Http1Transport) needs { std.sys.Net, std.sys.Poll } {
+    t.reusable = false
+    t.ch.close()
+}
+
+pub fn Http1Transport.exchange(
+    mut t: Http1Transport,
+    req_head: veil.http.RequestHead,
+    req_body: [u8],
+    max_body_bytes: u64,
+    deadline_ns: u64,
+) -> ExchangeOutput needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let wire = try {
+        encode_h1_wire_request(req_head, req_body)?
+    } catch {
+        e => {
+            t.reusable = false
+            fail e
+        },
+    }
+    try {
+        t.ch.send_all(wire.view_of(), deadline_ns)?
+    } catch {
+        e => {
+            t.reusable = false
+            fail e
+        },
+    }
+
+    let rx: Vec<u8> = Vec.new()
+    loop {
+        let got = try {
+            t.ch.recv_chunk(mut rx, deadline_ns)?
+        } catch {
+            e => {
+                t.reusable = false
+                fail e
+            },
+        }
+        let parsed = try {
+            try_parse_h1_wire_response(rx.view_of(), got == 0u64, req_head.method, max_body_bytes)?
+        } catch {
+            e => {
+                t.reusable = false
+                fail e
+            },
+        }
+        if move parsed is .Some(decoded) {
+            t.reusable = got > 0u64 && decoded.keep_alive && decoded.consumed == rx.len()
+            return ExchangeOutput {
+                head: decoded.head.clone(),
+                body: decoded.body.clone(),
+                version: .Http1,
+            }
+        }
+        if got == 0u64 {
+            t.reusable = false
+            fail Error.io("HTTP/1.1 peer closed connection mid-response")
+        }
+    }
+}

@@ -1,0 +1,9 @@
+namespace veil
+
+@derive(Copy, Eq)
+pub enum HttpVersion {
+    Auto
+    Http1
+    Http2
+    Http3
+}

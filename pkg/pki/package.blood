@@ -1,0 +1,30 @@
+Package {
+    name: "veil.pki"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep {
+            name: "octet"
+            source: .Git {
+                url: "https://github.com/SilentBless/octet.git"
+                rev: "66530f3a530d5db9c978a217bc1855706bb0b0c1"
+                path: "pkg/octet"
+            }
+            caps: []
+        }
+        Dep {
+            name: "signet"
+            source: .Git {
+                url: "https://github.com/SilentBless/signet.git"
+                rev: "ec7c5b5ed5abd6f657cb138ca35986f699c798c5"
+                path: "pkg/signet"
+            }
+            caps: []
+        }
+        Dep {
+            name: "brotli"
+            source: .Blood
+            caps: []
+        }
+    ]
+}

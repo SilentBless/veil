@@ -1,0 +1,153 @@
+namespace veil.pki
+
+@derive(octet.Embedded)
+@octet.be
+priv service SctOpaqueWire {
+    @octet.length_of(entry, min: 1, limit: 65535) fn entry_len() -> u16
+    fn entry() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service SctListWire {
+    @octet.length_of(entries, min: 1, limit: 65535) fn list_len() -> u16
+    fn entries() -> [SctOpaqueWire.View]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service SctV1Wire {
+    @octet.constant(value: 0) fn version() -> u8
+    fn log_id() -> [u8; 32]
+    fn timestamp_ms() -> u64
+    @octet.length_of(extensions, limit: 65535) fn ext_len() -> u16
+    fn extensions() -> [u8]
+    fn hash_alg() -> u8
+    fn sig_alg() -> u8
+    @octet.length_of(signature, min: 1, limit: 65535) fn sig_len() -> u16
+    fn signature() -> [u8]
+}
+
+/// RFC 6962 Section 3.2 v1 SignedCertificateTimestamp entry.
+pub struct SctEntry {
+    pub log_id: [u8; 32]
+    pub timestamp_ms: u64
+    pub hash_alg: u8
+    pub sig_alg: u8
+    pub extensions: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// Parses an RFC 6962 `SignedCertificateTimestampList` wire block via `octet v0.3.0` nested sequences.
+pub fn parse_sct_list(b: [u8]) -> Vec<SctEntry> fails { Error } {
+    let outer = try { SctListWire.view(b)? } catch { _ => fail Error.MalformedSct }
+    let out: Vec<SctEntry> = Vec.new()
+    try {
+        outer.entries().for_each { item =>
+            let raw = item.entry()
+            if raw[0] == 0u8 {
+                let v1 = SctV1Wire.view(raw)?
+                let log_id = [0u8; 32]
+                let _ = std.slice.copy_bytes(mut log_id, v1.log_id())
+                out.push(SctEntry {
+                    log_id,
+                    timestamp_ms: v1.timestamp_ms(),
+                    hash_alg: v1.hash_alg(),
+                    sig_alg: v1.sig_alg(),
+                    extensions: v1.extensions().to_vec(),
+                    signature: v1.signature().to_vec(),
+                })
+            }
+        }?
+    } catch {
+        _ => fail Error.MalformedSct,
+    }
+    if out.len() == 0u64 {
+        fail Error.MalformedSct
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum OcspCertStatus {
+    Good
+    Revoked
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub struct OcspSummary {
+    pub status: OcspCertStatus
+    pub produced_at_unix: i64
+}
+
+/// Parses an RFC 6960 ASN.1 DER `OCSPResponse` stapled via TLS `status_request` (`0x0005`),
+/// rejecting malformed DER and surfacing `Error.OcspRevoked` if any `SingleResponse` reports revocation.
+pub fn parse_ocsp_response(der: [u8]) -> OcspSummary fails { Error } {
+    let outer = signet.encoding.DerReader.new(der)
+    let root = try { outer.read_sequence()? } catch { _ => fail Error.MalformedOcsp }
+    if !outer.is_empty() {
+        fail Error.MalformedOcsp
+    }
+    let status_bytes = try { root.read_tlv(0x0au8)? } catch { _ => fail Error.MalformedOcsp }
+    if status_bytes.len() != 1u64 || status_bytes[0] != 0u8 {
+        fail Error.MalformedOcsp
+    }
+    let bytes_box = try { root.read_tlv(0xa0u8)? } catch { _ => fail Error.MalformedOcsp }
+    if !root.is_empty() {
+        fail Error.MalformedOcsp
+    }
+    let rb_outer = signet.encoding.DerReader.new(bytes_box)
+    let rb = try { rb_outer.read_sequence()? } catch { _ => fail Error.MalformedOcsp }
+    if !rb_outer.is_empty() {
+        fail Error.MalformedOcsp
+    }
+    let oid = try { rb.read_tlv(0x06u8)? } catch { _ => fail Error.MalformedOcsp }
+    if !oid.eq(b"\x2b\x06\x01\x05\x05\x07\x30\x01\x01") {
+        fail Error.MalformedOcsp
+    }
+    let basic_der = try { rb.read_tlv(0x04u8)? } catch { _ => fail Error.MalformedOcsp }
+    if !rb.is_empty() {
+        fail Error.MalformedOcsp
+    }
+    let b_outer = signet.encoding.DerReader.new(basic_der)
+    let basic = try { b_outer.read_sequence()? } catch { _ => fail Error.MalformedOcsp }
+    if !b_outer.is_empty() {
+        fail Error.MalformedOcsp
+    }
+    let tbs_bytes = try { basic.read_tlv(0x30u8)?.to_vec() } catch { _ => fail Error.MalformedOcsp }
+    let _ = try { basic.read_sequence()? } catch { _ => fail Error.MalformedOcsp }
+    let sig = try { basic.read_bit_string_bytes()? } catch { _ => fail Error.MalformedOcsp }
+    if sig.len() == 0u64 || !basic.is_empty() {
+        fail Error.MalformedOcsp
+    }
+    let tbs = signet.encoding.DerReader.new(tbs_bytes)
+    if tbs.peek_tag() is .Some(0xa0u8) {
+        let _ = try { tbs.read_tlv(0xa0u8)? } catch { _ => fail Error.MalformedOcsp }
+    }
+    let (rtag, _) = try { tbs.read_any_tlv()? } catch { _ => fail Error.MalformedOcsp }
+    if rtag != 0xa1u8 && rtag != 0xa2u8 {
+        fail Error.MalformedOcsp
+    }
+    let produced_at = try { parse_x509_time(mut tbs)? } catch { _ => fail Error.MalformedOcsp }
+    let responses = try { tbs.read_sequence()? } catch { _ => fail Error.MalformedOcsp }
+    if responses.is_empty() {
+        fail Error.MalformedOcsp
+    }
+    let overall = OcspCertStatus.Good
+    while !responses.is_empty() {
+        let single = try { responses.read_sequence()? } catch { _ => fail Error.MalformedOcsp }
+        let _ = try { single.read_sequence()? } catch { _ => fail Error.MalformedOcsp }
+        let (stag, _) = try { single.read_any_tlv()? } catch { _ => fail Error.MalformedOcsp }
+        if stag == 0x80u8 {
+            // good [0] IMPLICIT NULL
+        } else if stag == 0xa1u8 {
+            fail Error.OcspRevoked
+        } else if stag == 0x82u8 {
+            overall = .Unknown
+        } else {
+            fail Error.MalformedOcsp
+        }
+    }
+    OcspSummary { status: overall, produced_at_unix: produced_at }
+}

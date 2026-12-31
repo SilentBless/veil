@@ -1,0 +1,625 @@
+namespace tests.veil
+
+@derive(std.Json)
+priv struct JsonPayload {
+    pub action: str
+    pub count: u64
+}
+
+@derive(Copy, std.Json)
+priv struct ProbeOk {
+    pub ok: bool
+}
+
+priv fn is_stopped(flag: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(flag) { mut stopped =>
+        stopped
+    }
+}
+
+priv fn mark_stopped(flag: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.with_mutex(flag) { mut stopped =>
+        stopped = true
+    }
+}
+
+priv fn publish_port(slot: std.sync.Shared<std.sync.Mutex<Option<u16>>>, port: u16) {
+    std.sync.Shared.with_mutex(slot) { mut p =>
+        p = .Some(port)
+    }
+}
+
+priv fn wait_for_port(
+    slot: std.sync.Shared<std.sync.Mutex<Option<u16>>>,
+    deadline_ns: u64,
+) -> u16 needs { std.sys.Clock } fails { veil.Error } {
+    loop {
+        let found = std.sync.Shared.with_mutex(slot) { mut p =>
+            p
+        }
+        if found is .Some(port) {
+            return port
+        }
+        if veil.mono_now_ns() >= deadline_ns {
+            fail veil.Error.timeout()
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn run_inception_until_stopped(
+    cfg: veil.inception.InceptionConfig,
+    port_slot: std.sync.Shared<std.sync.Mutex<Option<u16>>>,
+    stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    deadline_ns: u64,
+) -> (bool, veil.inception.CapturedReport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { veil.Error } {
+    let srv = veil.inception.InceptionServer.bind(cfg)?
+    defer {
+        srv.close()
+    }
+    publish_port(port_slot, srv.local_port())
+    while !is_stopped(stop_flag) {
+        if veil.mono_now_ns() >= deadline_ns {
+            fail veil.Error.timeout()
+        }
+        srv.step(5000000u64)?
+    }
+    let complete = srv.is_complete()
+    let rep = srv.report()
+    (complete, move rep)
+}
+
+priv fn accept_one_tcp(
+    listener: std.os.Fd,
+    deadline_ns: u64,
+) -> veil.TcpChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { veil.Error, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer {
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let now = veil.mono_now_ns()
+    if now >= deadline_ns {
+        fail veil.Error.timeout()
+    }
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(deadline_ns - now))?
+    if ready == 0u64 {
+        fail veil.Error.timeout()
+    }
+    let accepted = std.sys.Net.accept_nonblocking(listener)?
+    veil.TcpChannel.from_accepted(move accepted)?
+}
+
+priv fn recv_exact_at_least(
+    mut ch: veil.TcpChannel,
+    mut buf: Vec<u8>,
+    needed: u64,
+    deadline_ns: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { veil.Error } {
+    while buf.len() < needed {
+        let got = ch.recv_chunk(mut buf, deadline_ns)?
+        if got == 0u64 {
+            fail veil.Error.io("unexpected EOF from client")
+        }
+    }
+}
+
+priv fn run_socks5h_mock_proxy(
+    listener: std.os.Fd,
+    expected_host: str,
+    expected_port: u16,
+    deadline_ns: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { veil.Error } {
+    let ch = try {
+        accept_one_tcp(listener, deadline_ns)?
+    } catch {
+        std.sys.IoError { .. } => fail veil.Error.io("accept failed"),
+        e => fail e,
+    }
+    defer {
+        ch.close()
+    }
+
+    // 1. Read SOCKS5 client greeting: [VER=0x05, NMETHODS, METHODS...]
+    let buf: Vec<u8> = Vec.new()
+    recv_exact_at_least(mut ch, mut buf, 2u64, deadline_ns)?
+    assert buf[0] == 0x05u8
+    let nmethods = buf[1].to_u64()
+    assert nmethods >= 1u64
+    recv_exact_at_least(mut ch, mut buf, 2u64 + nmethods, deadline_ns)?
+
+    // Reply: SOCKS5 no-auth chosen [0x05, 0x00]
+    let choice: [u8; 2] = [0x05u8, 0x00u8]
+    ch.send_all(choice, deadline_ns)?
+
+    // 2. Read SOCKS5h CONNECT request: [0x05, 0x01, 0x00, ATYP=0x03, DLEN, DOMAIN..., PORT_HI, PORT_LO]
+    buf.clear()
+    recv_exact_at_least(mut ch, mut buf, 5u64, deadline_ns)?
+    assert buf[0] == 0x05u8
+    assert buf[1] == 0x01u8
+    assert buf[2] == 0x00u8
+    assert buf[3] == 0x03u8
+    let dlen = buf[4].to_u64()
+    recv_exact_at_least(mut ch, mut buf, 5u64 + dlen + 2u64, deadline_ns)?
+    let domain = try {
+        std.bytes.to_str(buf.view_of()[5u64..(5u64 + dlen)])?
+    } catch {
+        _ => fail veil.Error.io("invalid UTF-8 domain in SOCKS5h request"),
+    }
+    assert domain == expected_host
+    let port_hi = buf[5u64 + dlen].to_u16()
+    let port_lo = buf[5u64 + dlen + 1u64].to_u16()
+    let req_port = (port_hi << 8u16) | port_lo
+    assert req_port == expected_port
+
+    // Reply: SOCKS5 succeeded, bound 127.0.0.1:0
+    let ok_reply: [u8; 10] = [
+        0x05u8,
+        0x00u8,
+        0x00u8,
+        0x01u8,
+        127u8,
+        0u8,
+        0u8,
+        1u8,
+        0u8,
+        0u8,
+    ]
+    ch.send_all(ok_reply, deadline_ns)?
+
+    // 3. Handle the tunneled HTTP/1.1 GET /hello request and return "proxied-ok"
+    buf.clear()
+    loop {
+        let got = ch.recv_chunk(mut buf, deadline_ns)?
+        if got == 0u64 {
+            fail veil.Error.io("client closed SOCKS5h tunnel before HTTP request")
+        }
+        let parsed: Option<veil.http.DecodedH1Request> = try {
+            .Some(veil.http.decode_h1_request(buf.view_of(), 65536u64, 4096u64)?)
+        } catch {
+            veil.http.Error.NeedMore => .None,
+            e => fail veil.Error.from_http(e),
+        }
+        if parsed is .Some(req) {
+            assert req.head.method == .Get
+            assert req.head.path == "/hello"
+            let wire: Vec<u8> = Vec.new()
+            try {
+                let resp_headers = veil.http.Headers.new()
+                resp_headers.set("content-type", "text/plain")?
+                resp_headers.set("connection", "close")?
+                let resp_head = veil.http.ResponseHead {
+                    status: 200u16,
+                    reason: "OK",
+                    headers: move resp_headers,
+                }
+                veil.http.encode_h1_response(resp_head, b"proxied-ok", mut wire)?
+            } catch {
+                e => fail veil.Error.from_http(e),
+            }
+            ch.send_all(wire.view_of(), deadline_ns)?
+            return
+        }
+    }
+}
+
+test "Request builders encode query fragments, auth headers, json, form, and multipart bodies" {
+    let r1 = veil.Request.get("https://example.test/a#end").query("a+b", "é ~")
+    assert r1.url == "https://example.test/a?a%2Bb=%C3%A9%20~#end"
+
+    let r2 = veil.Request.get("https://example.test/a?x=1#end").query("a+b", "é ~")
+    assert r2.url == "https://example.test/a?x=1&a%2Bb=%C3%A9%20~#end"
+
+    let bearer = veil.Request.get("https://example.test/api").bearer_auth("tok-123")?
+    assert bearer.headers.get("authorization") == .Some("Bearer tok-123")
+
+    let basic = veil.Request.get("https://example.test/api").basic_auth("alice", "s3cr:et")?
+    assert basic.headers.get("authorization") == .Some("Basic YWxpY2U6czNjcjpldA==")
+
+    let payload = JsonPayload {
+        action: "sync",
+        count: 7u64,
+    }
+    let json_req = veil.Request.post("https://example.test/json").json<JsonPayload>(payload)?
+    assert json_req.headers.get("content-type") == .Some("application/json")
+    let decoded = std.json.decode_bytes<JsonPayload>(json_req.body.view_of())?
+    assert decoded.action == "sync"
+    assert decoded.count == 7u64
+
+    let form_req = veil.Request.post("https://example.test/form").form([("x y", "+~*"), ("k", "v")])?
+    assert form_req.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+    let form_text = std.bytes.to_str(form_req.body.view_of())?
+    assert form_text == "x%20y=%2B~%2A&k=v"
+
+    let mp = veil.http.MultipartForm.new([
+        0x10u8,
+        0x21u8,
+        0x32u8,
+        0x43u8,
+        0x54u8,
+        0x65u8,
+        0x76u8,
+        0x87u8,
+        0x98u8,
+        0xa9u8,
+        0xbau8,
+        0xcbu8,
+        0xdcu8,
+        0xedu8,
+        0xfeu8,
+        0x0fu8,
+    ])
+    mp.text_field("note", "hello")?
+    mp.file_field("upload", "sample.txt", "text/plain", b"file-bytes")?
+    let mp_req = veil.Request.post("https://example.test/upload").multipart(mp)?
+    let ct = mp_req.headers.get("content-type") ?? ""
+    assert ct.starts_with("multipart/form-data; boundary=")
+    let mp_body = std.bytes.to_str(mp_req.body.view_of())?
+    assert mp_body.contains("name=\"note\"")
+    assert mp_body.contains("hello")
+    assert mp_body.contains("filename=\"sample.txt\"")
+    assert mp_body.contains("file-bytes")
+}
+
+test "ProxyConfig.parse supports http, socks5, and socks5h URLs with optional credentials" {
+    let http_proxy = veil.ProxyConfig.parse("http://user:pass@127.0.0.1:8080")?
+    match http_proxy {
+        .HttpConnect { host, port, auth } => {
+            assert host == "127.0.0.1"
+            assert port == 8080u16
+            let .Some(creds) = auth else {
+                fail veil.Error.io("expected HTTP proxy credentials")
+            }
+            assert creds.username == "user"
+            assert creds.password == "pass"
+        },
+        _ => fail veil.Error.io("expected HttpConnect variant"),
+    }
+
+    let s5 = veil.ProxyConfig.parse("socks5://127.0.0.1:1080")?
+    match s5 {
+        .Socks5 { host, port, auth, remote_dns } => {
+            assert host == "127.0.0.1"
+            assert port == 1080u16
+            assert auth is .None
+            assert !remote_dns
+        },
+        _ => fail veil.Error.io("expected Socks5 variant"),
+    }
+
+    let s5h = veil.ProxyConfig.parse("socks5h://u:p@proxy.example:9050")?
+    match s5h {
+        .Socks5 { host, port, auth, remote_dns } => {
+            assert host == "proxy.example"
+            assert port == 9050u16
+            assert remote_dns
+            let .Some(creds) = auth else {
+                fail veil.Error.io("expected SOCKS5h proxy credentials")
+            }
+            assert creds.username == "u"
+            assert creds.password == "p"
+        },
+        _ => fail veil.Error.io("expected Socks5h variant"),
+    }
+}
+
+test "CookieStore supports scoped set/get, JSON round-trip, and live share visibility" {
+    provide { std.sys.Clock.Live } {
+        let store_a = veil.CookieStore.new()
+        defer {
+            store_a.close()
+        }
+        let store_b = store_a.share()
+        defer {
+            store_b.close()
+        }
+        let scope = veil.browser.CookieScope {
+            domain: "example.test",
+            path: "/",
+        }
+        store_a.set(scope, "sid", "alpha")?
+        assert store_b.get("https://example.test/home", "sid")? == .Some("alpha")
+
+        store_b.set(scope, "theme", "dark")?
+        assert store_a.get("https://example.test/home", "theme")? == .Some("dark")
+
+        let exported = store_a.to_json()
+        let restored = veil.CookieStore.from_json(exported)?
+        defer {
+            restored.close()
+        }
+        assert restored.get("https://example.test/home", "sid")? == .Some("alpha")
+        assert restored.get("https://example.test/home", "theme")? == .Some("dark")
+    }
+}
+
+test "Client and Session upgrade H2 to H3 via Alt-Svc, send cookies and client hints, and pool connections" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = veil.inception.InceptionConfig.ephemeral_localhost(0u16, "veil-session-test")?
+        let roots = veil.pki.TrustStore.new()
+        roots.add_der(cfg.cert_chain[0].view_of())?
+
+        let port_slot = std.sync.Shared.new_mutex(Option<u16>.None)
+        defer {
+            std.sync.Shared.release_mutex(move port_slot)
+        }
+        let stop = std.sync.Shared.new_mutex(false)
+        defer {
+            std.sync.Shared.release_mutex(move stop)
+        }
+        let deadline_ns = veil.mono_now_ns() + veil.DEFAULT_TIMEOUT_NS
+
+        let client = veil.Client.with_roots(veil.browser.Profile.chrome(), roots)
+        defer {
+            client.close()
+        }
+
+        let base_out = ""
+        let report_out: Option<veil.inception.CapturedReport> = .None
+        scope {
+            let server_task = fork {
+                run_inception_until_stopped(cfg, port_slot, stop, deadline_ns)?
+            }
+
+            let client_res = try {
+                let port = wait_for_port(port_slot, deadline_ns)?
+                let base = "https://localhost:${port}"
+                base_out = base.clone()
+
+                let tab = client.tab()
+                defer {
+                    tab.close()
+                }
+                let nav_resp = tab.navigate("${base}/")?
+                assert nav_resp.is_ok()
+                assert nav_resp.version == .Http2
+                assert nav_resp.header("alt-svc") is .Some(_)
+                assert nav_resp.header("accept-ch") is .Some(_)
+                assert client.idle_connections() >= 1u64
+
+                let xhr_resp = tab.get("${base}/probe/xhr")?
+                assert xhr_resp.is_ok()
+                assert xhr_resp.version == .Http3
+                let parsed_ok = xhr_resp.json<ProbeOk>()?
+                assert parsed_ok.ok
+                assert client.idle_connections() >= 1u64
+            }
+
+            mark_stopped(stop)
+            let server_res = server_task.join()
+            client_res?
+            let (complete, rep) = server_res?
+            assert complete
+            report_out = .Some(move rep)
+        }
+
+        let .Some(report) = move report_out else {
+            fail veil.Error.io("missing inception report")
+        }
+        let .Some(fetch_hdrs) = report.fetch_headers else {
+            fail veil.Error.io("missing fetch headers")
+        }
+        let cookie_val = fetch_hdrs.get("cookie") ?? ""
+        assert cookie_val.contains("veil_inception=1")
+        assert fetch_hdrs.get("referer") == .Some("${base_out}/")
+        assert fetch_hdrs.get("sec-fetch-mode") == .Some("cors")
+        assert fetch_hdrs.contains("sec-ch-ua-arch")
+    }
+}
+
+test "PoolTasks shares one Client and CookieStore safely across 4 concurrent forked requests" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = veil.inception.InceptionConfig.ephemeral_localhost(0u16, "veil-concurrent-test")?
+        let roots = veil.pki.TrustStore.new()
+        roots.add_der(cfg.cert_chain[0].view_of())?
+
+        let port_slot = std.sync.Shared.new_mutex(Option<u16>.None)
+        defer {
+            std.sync.Shared.release_mutex(move port_slot)
+        }
+        let stop = std.sync.Shared.new_mutex(false)
+        defer {
+            std.sync.Shared.release_mutex(move stop)
+        }
+        let deadline_ns = veil.mono_now_ns() + veil.DEFAULT_TIMEOUT_NS
+
+        let client_cell = std.sync.Shared.new_mutex(
+            veil.Client.with_roots(veil.browser.Profile.chrome(), roots),
+        )
+        defer {
+            std.sync.Shared.release_mutex_with(move client_cell) { move c =>
+                c.close()
+            }
+        }
+        let main_client = std.sync.Shared.with_mutex(client_cell) { mut cl =>
+            cl.share()
+        }
+        defer {
+            main_client.close()
+        }
+        let shared_cookies = main_client.cookies()
+        defer {
+            shared_cookies.close()
+        }
+        let cookie_scope = veil.browser.CookieScope {
+            domain: "localhost",
+            path: "/",
+        }
+        shared_cookies.set(cookie_scope, "worker_seed", "ready")?
+
+        let base_out = ""
+        scope {
+            let server_task = fork {
+                run_inception_until_stopped(cfg, port_slot, stop, deadline_ns)?
+            }
+
+            let work_res = try {
+                let port = wait_for_port(port_slot, deadline_ns)?
+                let base = "https://localhost:${port}"
+                base_out = base.clone()
+
+                // Prime session cookies from `/` first, then hammer `/probe/xhr` concurrently across 4 fibers.
+                let seed_resp = main_client.get("${base}/")?
+                assert seed_resp.status == 200u16
+
+                let t1 = fork {
+                    let c = std.sync.Shared.with_mutex(client_cell) { mut cl =>
+                        cl.share()
+                    }
+                    defer {
+                        c.close()
+                    }
+                    let cs = c.cookies()
+                    defer {
+                        cs.close()
+                    }
+                    let r = c.get("${base}/probe/xhr")?
+                    assert r.status == 200u16
+                    let body = r.json<ProbeOk>()?
+                    assert body.ok
+                    let seen = cs.get("${base}/", "veil_inception")?
+                    assert seen == .Some("1")
+                }
+                let t2 = fork {
+                    let c = std.sync.Shared.with_mutex(client_cell) { mut cl =>
+                        cl.share()
+                    }
+                    defer {
+                        c.close()
+                    }
+                    let cs = c.cookies()
+                    defer {
+                        cs.close()
+                    }
+                    let r = c.get("${base}/probe/xhr")?
+                    assert r.status == 200u16
+                    let body = r.json<ProbeOk>()?
+                    assert body.ok
+                    let seen = cs.get("${base}/", "worker_seed")?
+                    assert seen == .Some("ready")
+                }
+                let t3 = fork {
+                    let c = std.sync.Shared.with_mutex(client_cell) { mut cl =>
+                        cl.share()
+                    }
+                    defer {
+                        c.close()
+                    }
+                    let cs = c.cookies()
+                    defer {
+                        cs.close()
+                    }
+                    let r = c.get("${base}/probe/xhr")?
+                    assert r.status == 200u16
+                    let body = r.json<ProbeOk>()?
+                    assert body.ok
+                    cs.set(cookie_scope, "from_t3", "yes")?
+                }
+                let t4 = fork {
+                    let c = std.sync.Shared.with_mutex(client_cell) { mut cl =>
+                        cl.share()
+                    }
+                    defer {
+                        c.close()
+                    }
+                    let cs = c.cookies()
+                    defer {
+                        cs.close()
+                    }
+                    let r = c.get("${base}/probe/xhr")?
+                    assert r.status == 200u16
+                    let body = r.json<ProbeOk>()?
+                    assert body.ok
+                    cs.set(cookie_scope, "from_t4", "yes")?
+                }
+
+                let r1 = t1.join()
+                let r2 = t2.join()
+                let r3 = t3.join()
+                let r4 = t4.join()
+                r1?
+                r2?
+                r3?
+                r4?
+            }
+
+            mark_stopped(stop)
+            let server_res = server_task.join()
+            work_res?
+            let (_, _) = server_res?
+        }
+
+        assert shared_cookies.get("${base_out}/", "veil_inception")? == .Some("1")
+        assert shared_cookies.get("${base_out}/", "worker_seed")? == .Some("ready")
+        assert shared_cookies.get("${base_out}/", "from_t3")? == .Some("yes")
+        assert shared_cookies.get("${base_out}/", "from_t4")? == .Some("yes")
+    }
+}
+
+test "Client tunnels plain HTTP requests over a loopback SOCKS5h proxy with remote DNS" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer {
+            std.sys.Net.close_quiet(move listener)
+        }
+        let proxy_port = std.sys.Net.local_port(listener)?
+        let target_port = 18080u16
+        let deadline_ns = veil.mono_now_ns() + veil.DEFAULT_TIMEOUT_NS
+
+        let client = veil.Client.with_roots(
+            veil.browser.Profile.chrome(),
+            veil.pki.TrustStore.new(),
+        )
+        defer {
+            client.close()
+        }
+        client.settings.proxy = .Some(veil.ProxyConfig.parse("socks5h://127.0.0.1:${proxy_port}")?)
+
+        scope {
+            let proxy_task = fork {
+                run_socks5h_mock_proxy(listener, "localhost", target_port, deadline_ns)?
+            }
+
+            let req_res = try {
+                let resp = client.get("http://localhost:${target_port}/hello")?
+                assert resp.status == 200u16
+                assert resp.text()? == "proxied-ok"
+            }
+
+            let proxy_res = proxy_task.join()
+            req_res?
+            proxy_res?
+        }
+    }
+}

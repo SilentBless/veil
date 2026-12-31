@@ -1,0 +1,23 @@
+Package {
+    name: "veil.inception"
+    version: "0.1.0"
+    entry: "veil.inception.main"
+    caps: [.Net, .Clock, .Random, .Fs, .Stdio, .Env]
+    deps: [
+        Dep {
+            name: "signet"
+            source: .Git {
+                url: "https://github.com/SilentBless/signet.git"
+                rev: "ec7c5b5ed5abd6f657cb138ca35986f699c798c5"
+                path: "pkg/signet"
+            }
+            caps: []
+        }
+        Dep { name: "veil", caps: [.Net, .Clock, .Random, .Fs] }
+        Dep { name: "veil.pki", caps: [] }
+        Dep { name: "veil.tls", caps: [] }
+        Dep { name: "veil.quic", caps: [] }
+        Dep { name: "veil.http", caps: [] }
+        Dep { name: "veil.browser", caps: [] }
+    ]
+}

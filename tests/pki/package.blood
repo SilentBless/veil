@@ -1,0 +1,17 @@
+Package {
+    name: "tests.pki"
+    version: "0.1.0"
+    caps: []
+    test_deps: [
+        Dep {
+            name: "signet"
+            source: .Git {
+                url: "https://github.com/SilentBless/signet.git"
+                rev: "ec7c5b5ed5abd6f657cb138ca35986f699c798c5"
+                path: "pkg/signet"
+            }
+            caps: []
+        }
+        Dep { name: "veil.pki", caps: [] }
+    ]
+}

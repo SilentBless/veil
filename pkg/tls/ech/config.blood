@@ -1,0 +1,275 @@
+namespace veil.tls
+
+pub const ECH_VERSION_V1: u16 = EXT_ECH
+
+@derive(octet.Layout)
+@octet.be
+priv service EchConfigListWire {
+    @octet.length_of(configs_raw, min: 4, limit: 65535) fn list_len() -> u16
+    fn configs_raw() -> [u8]
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service EchConfigOuterWire {
+    fn version() -> u16
+    @octet.length_of(contents, min: 1, limit: 65535) fn length() -> u16
+    fn contents() -> [u8]
+}
+
+@derive(octet.Embedded)
+@octet.be
+priv service EchSuiteWire {
+    fn kdf_id() -> u16
+    fn aead_id() -> u16
+}
+
+@derive(octet.Layout)
+@octet.be
+priv service EchConfigContentsWire {
+    fn config_id() -> u8
+    fn kem_id() -> u16
+    @octet.length_of(public_key, min: 1, limit: 65535) fn pk_len() -> u16
+    fn public_key() -> [u8]
+    @octet.length_of(suites, min: 4, limit: 65532) fn suites_len() -> u16
+    fn suites() -> [EchSuiteWire.View]
+    fn maximum_name_length() -> u8
+    @octet.length_of(public_name, min: 1, limit: 255) fn name_len() -> u8
+    fn public_name() -> [u8]
+    @octet.length_of(extensions, limit: 65535) fn ext_len() -> u16
+    fn extensions() -> [ExtensionWire.View]
+}
+
+@derive(Copy, Eq)
+pub struct EchSymmetricSuite {
+    pub kdf_id: u16
+    pub aead_id: u16
+}
+
+/// RFC 9849 §4 `ECHConfig` (version `0xfe0d`) retaining `raw_config` for HPKE `info = "tls ech\x00" || ECHConfig`.
+pub struct EchConfig {
+    pub config_id: u8
+    pub kem_id: u16
+    pub public_key: Vec<u8>
+    pub cipher_suites: Vec<EchSymmetricSuite>
+    pub maximum_name_length: u8
+    pub public_name: str
+    pub extensions: Vec<RawExtension>
+    pub raw_config: Vec<u8>
+}
+
+/// Server-side RFC 9849 ECH private key + public `EchConfig`.
+pub struct EchServerKey {
+    pub config: EchConfig
+    pub private_key: Vec<u8>
+}
+
+pub fn EchServerKey.wipe(mut k: EchServerKey) {
+    wipe_vec(mut k.private_key)
+}
+
+priv fn validate_ech_public_name(name: [u8]) -> str fails { Error } {
+    if name.len() == 0u64 || name.len() > 255u64 || name[0] == '.' || name[name.len() - 1u64] == '.' {
+        fail illegal()
+    }
+    for b in name {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+        if !ok {
+            fail illegal()
+        }
+    }
+    try { std.bytes.to_str(name)?.clone() } catch { _ => fail malformed() }
+}
+
+/// Encodes one RFC 9849 §4 `ECHConfig` (`version = 0xfe0d`) via `octet.Layout`.
+pub fn encode_ech_config(
+    config_id: u8,
+    kem_id: u16,
+    public_key: [u8],
+    cipher_suites: [EchSymmetricSuite],
+    maximum_name_length: u8,
+    public_name: str,
+    extensions: [RawExtension],
+) -> Vec<u8> fails { Error } {
+    let name_bytes = std.bytes.of_str(public_name)
+    let _ = validate_ech_public_name(name_bytes.view_of())?
+    if public_key.len() == 0u64 || cipher_suites.len() == 0u64 {
+        fail illegal()
+    }
+    let suite_fields = Vec.with_capacity<EchSuiteWire.Fields>(cipher_suites.len())
+    for s in cipher_suites {
+        if s.aead_id == 0xffffu16 {
+            fail illegal()
+        }
+        suite_fields.push(EchSuiteWire.Fields {
+            kdf_id: s.kdf_id,
+            aead_id: s.aead_id,
+        })
+    }
+    let ext_fields = raw_extension_fields(extensions)?
+    let contents: Vec<u8> = Vec.new()
+    let _ = try {
+        EchConfigContentsWire.append(
+            mut contents,
+            config_id: config_id,
+            kem_id: kem_id,
+            public_key: public_key,
+            suites: suite_fields.view_of(),
+            maximum_name_length: maximum_name_length,
+            public_name: name_bytes.view_of(),
+            extensions: ext_fields.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        EchConfigOuterWire.append(
+            mut out,
+            version: ECH_VERSION_V1,
+            contents: contents.view_of(),
+        )?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+/// Encodes an RFC 9849 `ECHConfigList` (`ECHConfig configs<4..2^16-1>`).
+pub fn encode_ech_config_list(configs: [EchConfig]) -> Vec<u8> fails { Error } {
+    if configs.len() == 0u64 {
+        fail illegal()
+    }
+    let body: Vec<u8> = Vec.new()
+    for c in configs {
+        let wire = if c.raw_config.len() != 0u64 {
+            c.raw_config.clone()
+        } else {
+            encode_ech_config(
+                c.config_id,
+                c.kem_id,
+                c.public_key.view_of(),
+                c.cipher_suites.view_of(),
+                c.maximum_name_length,
+                c.public_name,
+                c.extensions.view_of(),
+            )?
+        }
+        for b in wire {
+            body.push(b)
+        }
+    }
+    let out: Vec<u8> = Vec.new()
+    let _ = try {
+        EchConfigListWire.append(mut out, configs_raw: body.view_of())?
+    } catch {
+        _ => fail malformed(),
+    }
+    out
+}
+
+/// Decodes an RFC 9849 `ECHConfigList`, preserving `raw_config` per entry and skipping unknown versions per §4.
+pub fn decode_ech_config_list(raw: [u8]) -> Vec<EchConfig> fails { Error } {
+    let list_view = try { EchConfigListWire.view(raw)? } catch { _ => fail malformed() }
+    let data = list_view.configs_raw()
+    let at = 0u64
+    let out: Vec<EchConfig> = Vec.new()
+    while at < data.len() {
+        let start = at
+        let outer = try { EchConfigOuterWire.read_at(data, mut at)? } catch { _ => fail malformed() }
+        if outer.version() != ECH_VERSION_V1 {
+            continue
+        }
+        let raw_config = data[start..at].to_vec()
+        let c = try { EchConfigContentsWire.view(outer.contents())? } catch { _ => fail malformed() }
+        let suites: Vec<EchSymmetricSuite> = Vec.with_capacity(c.suites().len())
+        let sit = c.suites().iter()
+        while !sit.is_empty() {
+            let sw = try { EchSuiteWire.next(mut sit)? } catch { _ => fail malformed() }
+            if sw.aead_id() == 0xffffu16 {
+                fail illegal()
+            }
+            suites.push(EchSymmetricSuite {
+                kdf_id: sw.kdf_id(),
+                aead_id: sw.aead_id(),
+            })
+        }
+        let public_name = validate_ech_public_name(c.public_name())?
+        let extensions = collect_extensions(c.extensions())?
+        out.push(EchConfig {
+            config_id: c.config_id(),
+            kem_id: c.kem_id(),
+            public_key: c.public_key().to_vec(),
+            cipher_suites: move suites,
+            maximum_name_length: c.maximum_name_length(),
+            public_name: move public_name,
+            extensions: move extensions,
+            raw_config,
+        })
+    }
+    out
+}
+
+/// Deterministically derives a server ECH keypair + `EchConfig` from `seed` via `signet.hpke.derive_keypair`.
+pub fn EchServerKey.from_seed(
+    seed: [u8; 32],
+    config_id: u8,
+    kem: signet.hpke.Kem,
+    cipher_suites: [EchSymmetricSuite],
+    maximum_name_length: u8,
+    public_name: str,
+) -> EchServerKey fails { Error } {
+    let sk_buf = [0u8; 48]
+    let pk_buf = [0u8; 97]
+    let (n_sk, n_pk) = try {
+        signet.hpke.derive_keypair(kem, seed, mut sk_buf[0..kem.n_sk()], mut pk_buf[0..kem.n_pk()])?
+    } catch {
+        _ => fail Error.CryptoFailure,
+    }
+    let raw_config = encode_ech_config(
+        config_id,
+        kem.id(),
+        pk_buf[0..n_pk],
+        cipher_suites,
+        maximum_name_length,
+        public_name,
+        [],
+    )?
+    let list_wire: Vec<u8> = Vec.new()
+    let _ = try {
+        EchConfigListWire.append(mut list_wire, configs_raw: raw_config.view_of())?
+    } catch {
+        _ => {
+            signet.wipe(mut sk_buf)
+            fail Error.CryptoFailure
+        },
+    }
+    let parsed = decode_ech_config_list(list_wire.view_of())?
+    let sk_vec = sk_buf[0..n_sk].to_vec()
+    signet.wipe(mut sk_buf)
+    if parsed.len() != 1u64 {
+        wipe_vec(mut sk_vec)
+        fail Error.CryptoFailure
+    }
+    EchServerKey {
+        config: parsed[0].clone(),
+        private_key: move sk_vec,
+    }
+}
+
+/// Convenience X25519 + HKDF-SHA256 + (AES-128-GCM, ChaCha20-Poly1305) ECH server key matching Chrome/Cloudflare defaults.
+pub fn EchServerKey.default_x25519(
+    seed: [u8; 32],
+    config_id: u8,
+    public_name: str,
+) -> EchServerKey fails { Error } {
+    let suites = [
+        EchSymmetricSuite { kdf_id: 0x0001u16, aead_id: 0x0001u16 },
+        EchSymmetricSuite { kdf_id: 0x0001u16, aead_id: 0x0003u16 },
+    ]
+    EchServerKey.from_seed(seed, config_id, .DhkemX25519HkdfSha256, suites, 64u8, public_name)?
+}

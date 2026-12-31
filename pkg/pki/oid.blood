@@ -1,0 +1,144 @@
+namespace veil.pki
+
+@derive(Copy, Eq)
+pub enum SigAlg {
+    Ed25519
+    EcdsaP256Sha256
+    EcdsaP384Sha384
+    RsaPkcs1Sha256
+    RsaPkcs1Sha384
+    RsaPkcs1Sha512
+    RsaPssSha256
+    RsaPssSha384
+    RsaPssSha512
+}
+
+priv const DER_TAG_NULL: u8 = 0x05u8
+priv const DER_TAG_OID: u8 = 0x06u8
+priv const DER_TAG_CTX0: u8 = 0xa0u8
+priv const DER_TAG_CTX1: u8 = 0xa1u8
+priv const DER_TAG_CTX2: u8 = 0xa2u8
+
+priv const RSA_PSS_DEFAULT_SALT_LEN: u32 = 20u32
+priv const PKCS1_ALGO_RSASSA_PSS: u8 = 10u8
+priv const PKCS1_ALGO_SHA256_RSA: u8 = 11u8
+priv const PKCS1_ALGO_SHA384_RSA: u8 = 12u8
+priv const PKCS1_ALGO_SHA512_RSA: u8 = 13u8
+
+priv const NIST_HASH_SHA256: u32 = 1u32
+priv const NIST_HASH_SHA384: u32 = 2u32
+priv const NIST_HASH_SHA512: u32 = 3u32
+
+priv fn tlv(mut r: signet.encoding.DerReader, tag: u8) -> [u8] from { r } fails { Error } {
+    try {
+        r.read_tlv(tag)?
+    } catch {
+        _ => fail Error.MalformedDer,
+    }
+}
+
+priv fn sequence(mut r: signet.encoding.DerReader) -> signet.encoding.DerReader from { r } fails { Error } {
+    try {
+        r.read_sequence()?
+    } catch {
+        _ => fail Error.MalformedDer,
+    }
+}
+
+priv fn finish(r: signet.encoding.DerReader) fails { Error } {
+    if !r.is_empty() {
+        fail Error.MalformedDer
+    }
+}
+
+priv fn uint(mut r: signet.encoding.DerReader) -> u32 fails { Error } {
+    try {
+        r.read_integer_u32()?
+    } catch {
+        _ => fail Error.MalformedDer,
+    }
+}
+
+priv fn wrapped(tag: u8, body: [u8]) -> Vec<u8> {
+    let b = signet.encoding.DerBuf.new()
+    b.write_tlv(tag, body)
+    b.into_bytes()
+}
+
+priv fn read_hash_id(mut r: signet.encoding.DerReader) -> u32 fails { Error } {
+    let s = sequence(mut r)?
+    let oid = tlv(mut s, DER_TAG_OID)?
+    if oid.len() != 9u64 || !oid[0..8].eq(b"\x60\x86\x48\x01\x65\x03\x04\x02") {
+        fail Error.UnsupportedSignatureAlgorithm
+    }
+    let n = oid[8].to_u32()
+    if !s.is_empty() && tlv(mut s, DER_TAG_NULL)?.len() != 0u64 {
+        fail Error.MalformedDer
+    }
+    finish(s)?
+    finish(r)?
+    match n {
+        NIST_HASH_SHA256 => 32u32,
+        NIST_HASH_SHA384 => 48u32,
+        NIST_HASH_SHA512 => 64u32,
+        _ => fail Error.UnsupportedSignatureAlgorithm,
+    }
+}
+
+priv fn parse_pss(mut params: signet.encoding.DerReader, key_restriction: bool) -> SigAlg fails { Error } {
+    let p = sequence(mut params)?
+    let h = signet.encoding.DerReader.new(tlv(mut p, DER_TAG_CTX0)?)
+    let size = read_hash_id(mut h)?
+    let mg = signet.encoding.DerReader.new(tlv(mut p, DER_TAG_CTX1)?)
+    let m = sequence(mut mg)?
+    if !tlv(mut m, DER_TAG_OID)?.eq(b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08") || read_hash_id(mut m)? != size {
+        fail Error.UnsupportedSignatureAlgorithm
+    }
+    finish(mg)?
+    let salt_size = RSA_PSS_DEFAULT_SALT_LEN
+    if p.peek_tag() is .Some(DER_TAG_CTX2) {
+        let salt = signet.encoding.DerReader.new(tlv(mut p, DER_TAG_CTX2)?)
+        salt_size = uint(mut salt)?
+        finish(salt)?
+    }
+    if salt_size > size || (!key_restriction && salt_size != size) {
+        fail Error.UnsupportedSignatureAlgorithm
+    }
+    finish(p)?
+    finish(params)?
+    match size {
+        32u32 => .RsaPssSha256,
+        48u32 => .RsaPssSha384,
+        _ => .RsaPssSha512,
+    }
+}
+
+priv fn signature_id(body: [u8]) -> SigAlg fails { Error } {
+    let r = signet.encoding.DerReader.new(body)
+    let oid = tlv(mut r, DER_TAG_OID)?
+    let alg: SigAlg = if oid.eq(b"\x2b\x65\x70") {
+        .Ed25519
+    } else if oid.eq(b"\x2a\x86\x48\xce\x3d\x04\x03\x02") {
+        .EcdsaP256Sha256
+    } else if oid.eq(b"\x2a\x86\x48\xce\x3d\x04\x03\x03") {
+        .EcdsaP384Sha384
+    } else if oid.len() == 9u64 && oid[0..8].eq(b"\x2a\x86\x48\x86\xf7\x0d\x01\x01") {
+        let id = oid[8]
+        if id == PKCS1_ALGO_RSASSA_PSS {
+            return parse_pss(mut r, false)?
+        }
+        if !r.is_empty() && tlv(mut r, DER_TAG_NULL)?.len() != 0u64 {
+            fail Error.MalformedDer
+        }
+        match id {
+            PKCS1_ALGO_SHA256_RSA => .RsaPkcs1Sha256,
+            PKCS1_ALGO_SHA384_RSA => .RsaPkcs1Sha384,
+            PKCS1_ALGO_SHA512_RSA => .RsaPkcs1Sha512,
+            _ => fail Error.UnsupportedSignatureAlgorithm,
+        }
+    } else {
+        fail Error.UnsupportedSignatureAlgorithm
+    }
+    finish(r)?
+    alg
+}

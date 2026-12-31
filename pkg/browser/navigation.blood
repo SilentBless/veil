@@ -1,0 +1,640 @@
+namespace veil.browser
+
+@derive(Copy, Eq)
+pub enum ReferrerPolicy {
+    NoReferrer
+    NoReferrerWhenDowngrade
+    Origin
+    OriginWhenCrossOrigin
+    SameOrigin
+    StrictOrigin
+    StrictOriginWhenCrossOrigin
+    UnsafeUrl
+}
+
+priv fn trim_token(raw: [u8]) -> Option<str> {
+    let start = 0u64
+    let end = raw.len()
+    while start < end && (raw[start] == 0x20u8 || raw[start] == 0x09u8) {
+        start += 1u64
+    }
+    while end > start && (raw[end - 1u64] == 0x20u8 || raw[end - 1u64] == 0x09u8) {
+        end -= 1u64
+    }
+    if start == end {
+        return .None
+    }
+    try {
+        .Some(std.bytes.to_str(raw[start..end])?.clone())
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+}
+
+priv fn parse_referrer_token(tok: str) -> Option<ReferrerPolicy> {
+    if veil.http.ascii_eq_ignore_case_str(tok, "no-referrer") { return .Some(.NoReferrer) }
+    if veil.http.ascii_eq_ignore_case_str(tok, "no-referrer-when-downgrade") { return .Some(.NoReferrerWhenDowngrade) }
+    if veil.http.ascii_eq_ignore_case_str(tok, "origin") { return .Some(.Origin) }
+    if veil.http.ascii_eq_ignore_case_str(tok, "origin-when-cross-origin") { return .Some(.OriginWhenCrossOrigin) }
+    if veil.http.ascii_eq_ignore_case_str(tok, "same-origin") { return .Some(.SameOrigin) }
+    if veil.http.ascii_eq_ignore_case_str(tok, "strict-origin") { return .Some(.StrictOrigin) }
+    if veil.http.ascii_eq_ignore_case_str(tok, "strict-origin-when-cross-origin") { return .Some(.StrictOriginWhenCrossOrigin) }
+    if veil.http.ascii_eq_ignore_case_str(tok, "unsafe-url") { return .Some(.UnsafeUrl) }
+    .None
+}
+
+/// Parses a `Referrer-Policy` header returning the last recognized policy token (W3C Referrer Policy Section 8.1).
+pub fn ReferrerPolicy.parse_header(raw: str) -> Option<ReferrerPolicy> {
+    let bytes = std.bytes.of_str(raw)
+    let b = bytes.view_of()
+    let found: Option<ReferrerPolicy> = .None
+    let start = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == 0x2cu8 {
+            if trim_token(b[start..i]) is .Some(tok) {
+                if parse_referrer_token(tok) is .Some(p) {
+                    found = .Some(p)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if trim_token(b[start..b.len()]) is .Some(last_tok) {
+        if parse_referrer_token(last_tok) is .Some(p) {
+            found = .Some(p)
+        }
+    }
+    found
+}
+
+/// Computes the outgoing `Referer` header value according to `policy`.
+pub fn compute_referer(policy: ReferrerPolicy, from: veil.http.Url, to: veil.http.Url) -> Option<str> {
+    let from_origin = from.origin()
+    let to_origin = to.origin()
+    let is_downgrade = from_origin.is_https() && !to_origin.is_https()
+    let same_origin = veil.http.Origin.eq(from_origin, to_origin)
+    let origin_only = "${from_origin.serialize()}/"
+    let full_url = from.serialize()
+
+    match policy {
+        .NoReferrer => .None,
+        .NoReferrerWhenDowngrade => {
+            if is_downgrade { .None } else { .Some(full_url) }
+        },
+        .Origin => .Some(origin_only),
+        .OriginWhenCrossOrigin => {
+            if same_origin { .Some(full_url) } else { .Some(origin_only) }
+        },
+        .SameOrigin => {
+            if same_origin { .Some(full_url) } else { .None }
+        },
+        .StrictOrigin => {
+            if is_downgrade { .None } else { .Some(origin_only) }
+        },
+        .StrictOriginWhenCrossOrigin => {
+            if is_downgrade {
+                .None
+            } else if same_origin {
+                .Some(full_url)
+            } else {
+                .Some(origin_only)
+            }
+        },
+        .UnsafeUrl => .Some(full_url),
+    }
+}
+
+pub struct AltSvcEntry {
+    pub origin_key: str
+    pub h3_port: u16
+    pub expires_unix: i64
+}
+
+pub struct OriginHintsEntry {
+    pub origin_key: str
+    pub hints: Vec<str>
+}
+
+pub struct Context {
+    pub profile: Profile
+    pub cookies: CookieJar
+    pub current_document: Option<veil.http.Url>
+    pub referrer_policy: ReferrerPolicy
+    pub accept_ch_by_origin: Vec<OriginHintsEntry>
+    pub alt_svc_cache: Vec<AltSvcEntry>
+}
+
+pub fn Context.new(profile: Profile) -> Context {
+    Context {
+        profile: profile.clone(),
+        cookies: CookieJar.new(),
+        current_document: .None,
+        referrer_policy: .StrictOriginWhenCrossOrigin,
+        accept_ch_by_origin: Vec.new(),
+        alt_svc_cache: Vec.new(),
+    }
+}
+
+pub fn Context.with_cookies(profile: Profile, cookies: CookieJar) -> Context {
+    Context {
+        profile: profile.clone(),
+        cookies: cookies.clone(),
+        current_document: .None,
+        referrer_policy: .StrictOriginWhenCrossOrigin,
+        accept_ch_by_origin: Vec.new(),
+        alt_svc_cache: Vec.new(),
+    }
+}
+
+pub fn Context.chrome() -> Context {
+    Context.new(Profile.chrome())
+}
+
+pub fn Context.chrome157() -> Context {
+    Context.new(Profile.chrome157())
+}
+
+pub fn Context.chrome154() -> Context {
+    Context.new(Profile.chrome154())
+}
+
+pub fn Context.chrome151() -> Context {
+    Context.new(Profile.chrome151())
+}
+
+pub fn Context.firefox() -> Context {
+    Context.new(Profile.firefox())
+}
+
+pub fn Context.firefox162() -> Context {
+    Context.new(Profile.firefox162())
+}
+
+pub fn Context.firefox155() -> Context {
+    Context.new(Profile.firefox155())
+}
+
+pub fn Context.firefox154() -> Context {
+    Context.new(Profile.firefox154())
+}
+
+pub fn Context.safari() -> Context {
+    Context.new(Profile.safari())
+}
+
+pub fn Context.safari27_3() -> Context {
+    Context.new(Profile.safari27_3())
+}
+
+pub fn Context.safari26() -> Context {
+    Context.new(Profile.safari26())
+}
+
+pub fn Context.safari26_4() -> Context {
+    Context.new(Profile.safari26_4())
+}
+
+/// W3C Secure Contexts §3.2 potentially trustworthy origin check for Fetch Metadata (`Sec-Fetch-*`).
+priv fn is_potentially_trustworthy(origin: veil.http.Origin) -> bool {
+    if origin.is_https() {
+        return true
+    }
+    let h = origin.host
+    veil.http.ascii_eq_ignore_case_str(h, "localhost")
+        || h == "127.0.0.1"
+        || h == "::1"
+        || h == "[::1]"
+}
+
+priv fn priority_for_intent(family: BrowserFamily, intent: Intent) -> str {
+    match intent {
+        .Navigate => "u=0, i",
+        .FormSubmit => "u=0, i",
+        .SameOriginFetch | .CrossOriginFetch => {
+            if family == .Firefox {
+                "u=4"
+            } else {
+                "u=1, i"
+            }
+        },
+        .SubresourceScript => "u=1",
+        .SubresourceStyle => "u=0",
+        .SubresourceImage => "u=4, i",
+    }
+}
+
+priv fn lookup_opt_in_hints(ctx: Context, origin_key: str) -> Vec<str> {
+    for i in 0u64..ctx.accept_ch_by_origin.len() {
+        if ctx.accept_ch_by_origin[i].origin_key == origin_key {
+            return ctx.accept_ch_by_origin[i].hints.clone()
+        }
+    }
+    Vec.new()
+}
+
+priv fn store_opt_in_hints(mut ctx: Context, origin_key: str, hints: Vec<str>) {
+    for i in 0u64..ctx.accept_ch_by_origin.len() {
+        if ctx.accept_ch_by_origin[i].origin_key == origin_key {
+            ctx.accept_ch_by_origin[i].hints = hints.clone()
+            return
+        }
+    }
+    ctx.accept_ch_by_origin.push(OriginHintsEntry {
+        origin_key: origin_key.clone(),
+        hints: hints.clone(),
+    })
+}
+
+priv fn parse_accept_ch(raw: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(raw)
+    let b = bytes.view_of()
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == 0x2cu8 {
+            if trim_token(b[start..i]) is .Some(tok) {
+                out.push(move tok)
+            }
+            start = i + 1u64
+        }
+    }
+    if trim_token(b[start..b.len()]) is .Some(last_tok) {
+        out.push(move last_tok)
+    }
+    out
+}
+
+priv fn parse_u64_digits(raw: [u8]) -> Option<u64> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c < 0x30u8 || c > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (c - 0x30u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn remove_alt_svc(mut ctx: Context, origin_key: str) {
+    let keep: Vec<AltSvcEntry> = Vec.with_capacity(ctx.alt_svc_cache.len())
+    for i in 0u64..ctx.alt_svc_cache.len() {
+        if ctx.alt_svc_cache[i].origin_key != origin_key {
+            keep.push(ctx.alt_svc_cache[i].clone())
+        }
+    }
+    ctx.alt_svc_cache = move keep
+}
+
+priv fn store_alt_svc(mut ctx: Context, origin_key: str, h3_port: u16, expires_unix: i64) {
+    for i in 0u64..ctx.alt_svc_cache.len() {
+        if ctx.alt_svc_cache[i].origin_key == origin_key {
+            ctx.alt_svc_cache[i].h3_port = h3_port
+            ctx.alt_svc_cache[i].expires_unix = expires_unix
+            return
+        }
+    }
+    ctx.alt_svc_cache.push(AltSvcEntry {
+        origin_key: origin_key.clone(),
+        h3_port,
+        expires_unix,
+    })
+}
+
+priv fn parse_alt_svc_h3(raw: str) -> Option<(u16, i64)> {
+    let bytes = std.bytes.of_str(raw)
+    let b = bytes.view_of()
+    let start = 0u64
+    let i = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == 0x2cu8 {
+            let entry = b[start..i]
+            if parse_alt_svc_entry(entry) is .Some(found) {
+                return .Some(found)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_alt_svc_entry(entry: [u8]) -> Option<(u16, i64)> {
+    let parts: Vec<[u8]> = Vec.new()
+    let start = 0u64
+    for i in 0u64..entry.len() {
+        if entry[i] == 0x3bu8 {
+            parts.push(entry[start..i])
+            start = i + 1u64
+        }
+    }
+    parts.push(entry[start..entry.len()])
+    if parts.len() == 0u64 {
+        return .None
+    }
+
+    let .Some(head) = trim_token(parts[0]) else {
+        return .None
+    }
+    let head_bytes = std.bytes.of_str(head)
+    let hb = head_bytes.view_of()
+    // Match `h3=":PORT"`
+    if hb.len() < 7u64 {
+        return .None
+    }
+    if !veil.http.ascii_slice_eq_ignore_case_str(hb[0..4], "h3=\"") {
+        return .None
+    }
+    if hb[hb.len() - 1u64] != 0x22u8 {
+        return .None
+    }
+    let authority = hb[4..(hb.len() - 1u64)]
+    let colon = std.u64.MAX
+    for j in 0u64..authority.len() {
+        if authority[j] == 0x3au8 {
+            colon = j
+        }
+    }
+    if colon == std.u64.MAX || colon + 1u64 >= authority.len() {
+        return .None
+    }
+    let .Some(port_u64) = parse_u64_digits(authority[(colon + 1u64)..authority.len()]) else {
+        return .None
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+
+    let max_age = 86400i64
+    for k in 1u64..parts.len() {
+        if trim_token(parts[k]) is .Some(param) {
+            let pbytes = std.bytes.of_str(param)
+            let pb = pbytes.view_of()
+            if pb.len() > 3u64 && veil.http.ascii_slice_eq_ignore_case_str(pb[0..3], "ma=") {
+                if parse_u64_digits(pb[3..pb.len()]) is .Some(secs) {
+                    max_age = secs.cast_signed()
+                }
+            }
+        }
+    }
+    .Some((port_u64.to_u16(), max_age))
+}
+
+/// Builds a browser-authentic `RequestHead` with per-browser header order, `Sec-Fetch-*`, `Referer`, `Origin`, Client Hints, and `Cookie`.
+pub fn Context.prepare_request(
+    ctx: Context,
+    method: veil.http.Method,
+    url: veil.http.Url,
+    intent: Intent,
+    activation: Activation,
+    extra: veil.http.Headers,
+    framing: WireFraming,
+    now_unix: i64,
+) -> veil.http.RequestHead fails { veil.http.Error } {
+    let target_origin = url.origin()
+    let is_https = target_origin.is_https()
+    let origin_key = target_origin.serialize()
+
+    let sec_fetch_site = match ctx.current_document {
+        .None => "none",
+        .Some(doc) => {
+            let doc_origin = doc.origin()
+            if veil.http.Origin.eq(doc_origin, target_origin) {
+                "same-origin"
+            } else if veil.http.Origin.is_same_site(doc_origin, target_origin) {
+                "same-site"
+            } else {
+                "cross-site"
+            }
+        },
+    }
+
+    let sec_fetch_mode = match intent {
+        .Navigate => "navigate",
+        .FormSubmit => "navigate",
+        .SameOriginFetch => "cors",
+        .CrossOriginFetch => "cors",
+        .SubresourceScript => "no-cors",
+        .SubresourceStyle => "no-cors",
+        .SubresourceImage => "no-cors",
+    }
+
+    let sec_fetch_dest = match intent {
+        .Navigate => "document",
+        .FormSubmit => "document",
+        .SameOriginFetch => "empty",
+        .CrossOriginFetch => "empty",
+        .SubresourceScript => "script",
+        .SubresourceStyle => "style",
+        .SubresourceImage => "image",
+    }
+
+    let is_nav = intent == .Navigate || intent == .FormSubmit
+    let sec_fetch_user: Option<str> = if is_nav && activation == .User {
+        .Some("?1")
+    } else {
+        .None
+    }
+
+    let origin_hdr: Option<str> = match ctx.current_document {
+        .Some(doc) => {
+            let need_origin = intent == .CrossOriginFetch
+                || intent == .FormSubmit
+                || (method != .Get && method != .Head)
+            if need_origin {
+                .Some(doc.origin().serialize())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+
+    let referer_hdr: Option<str> = match ctx.current_document {
+        .Some(doc) => compute_referer(ctx.referrer_policy, doc, url),
+        .None => .None,
+    }
+
+    let initiator: Option<veil.http.Origin> = match ctx.current_document {
+        .Some(doc) => .Some(doc.origin()),
+        .None => .None,
+    }
+    let cookie_hdr = ctx.cookies.cookie_header_for(url, initiator, intent, now_unix)
+
+    let priority_hdr: Option<str> = if ctx.profile.send_priority_header && framing == .Multiplexed {
+        .Some(priority_for_intent(ctx.profile.kind.family(), intent))
+    } else {
+        .None
+    }
+
+    let trustworthy = is_potentially_trustworthy(target_origin)
+    let sf_site: Option<str> = if trustworthy { .Some(sec_fetch_site) } else { .None }
+    let sf_mode: Option<str> = if trustworthy { .Some(sec_fetch_mode) } else { .None }
+    let sf_user: Option<str> = if trustworthy { move sec_fetch_user } else { .None }
+    let sf_dest: Option<str> = if trustworthy { .Some(sec_fetch_dest) } else { .None }
+
+    let active_hints: Option<ClientHintsMeta> = if is_https {
+        ctx.profile.hints.clone()
+    } else {
+        .None
+    }
+    let opt_in_hints: Vec<str> = if is_https && active_hints is .Some(_) {
+        lookup_opt_in_hints(ctx, origin_key)
+    } else {
+        Vec.new()
+    }
+
+    let authority = target_origin.authority()
+    let headers = emit_browser_headers(HeaderEmission {
+        kind: ctx.profile.kind,
+        framing,
+        host: authority.clone(),
+        user_agent: ctx.profile.user_agent.clone(),
+        accept: ctx.profile.accepts.for_intent(intent),
+        accept_language: ctx.profile.accepts.language.clone(),
+        accept_encoding: ctx.profile.accepts.encoding.clone(),
+        upgrade_insecure_requests: is_nav,
+        origin: move origin_hdr,
+        referer: move referer_hdr,
+        cookie: move cookie_hdr,
+        priority: move priority_hdr,
+        sec_fetch_site: move sf_site,
+        sec_fetch_mode: move sf_mode,
+        sec_fetch_user: move sf_user,
+        sec_fetch_dest: move sf_dest,
+        hints: move active_hints,
+        opt_in_hints: move opt_in_hints,
+        extra: extra.clone(),
+    })?
+
+    veil.http.RequestHead {
+        method,
+        scheme: url.scheme.clone(),
+        authority: move authority,
+        path: url.request_target(),
+        headers: move headers,
+    }
+}
+
+/// Updates cookies, active document, `Referrer-Policy`, `Accept-CH`, and `Alt-Svc` state from a response.
+pub fn Context.observe_response(
+    mut ctx: Context,
+    url: veil.http.Url,
+    intent: Intent,
+    resp: veil.http.ResponseHead,
+    now_unix: i64,
+) {
+    let set_cookies = resp.headers.get_all("set-cookie")
+    for i in 0u64..set_cookies.len() {
+        let _ = ctx.cookies.ingest_set_cookie(url, set_cookies[i], now_unix)
+    }
+
+    if intent == .Navigate || intent == .FormSubmit {
+        ctx.current_document = .Some(url.clone())
+        if resp.headers.get("referrer-policy") is .Some(rp_raw) {
+            if ReferrerPolicy.parse_header(rp_raw) is .Some(rp) {
+                ctx.referrer_policy = rp
+            }
+        }
+    }
+
+    let origin = url.origin()
+    if origin.is_https() {
+        let origin_key = origin.serialize()
+        if ctx.profile.hints is .Some(_) {
+            if resp.headers.get("accept-ch") is .Some(ach) {
+                store_opt_in_hints(mut ctx, origin_key, parse_accept_ch(ach))
+            }
+        }
+
+        if resp.headers.get("alt-svc") is .Some(alt_raw) {
+            let alt_bytes = std.bytes.of_str(alt_raw)
+            let is_clear = match trim_token(alt_bytes.view_of()) {
+                .Some(trimmed) => veil.http.ascii_eq_ignore_case_str(trimmed, "clear"),
+                .None => false,
+            }
+            if is_clear {
+                remove_alt_svc(mut ctx, origin_key)
+            } else if parse_alt_svc_h3(alt_raw) is .Some((port, ma)) {
+                store_alt_svc(mut ctx, origin_key, port, now_unix + ma)
+            }
+        }
+    }
+}
+
+/// Returns the cached HTTP/3 port advertised via `Alt-Svc` if still fresh at `now_unix`.
+pub fn Context.alt_svc_h3_port(ctx: Context, origin: veil.http.Origin, now_unix: i64) -> Option<u16> {
+    let key = origin.serialize()
+    for i in 0u64..ctx.alt_svc_cache.len() {
+        let entry = ctx.alt_svc_cache[i]
+        if entry.origin_key == key {
+            if now_unix < entry.expires_unix {
+                return .Some(entry.h3_port)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn is_credential_header(name: str) -> bool {
+    veil.http.ascii_eq_ignore_case_str(name, "authorization")
+        || veil.http.ascii_eq_ignore_case_str(name, "proxy-authorization")
+        || veil.http.ascii_eq_ignore_case_str(name, "cookie")
+}
+
+priv fn is_body_header(name: str) -> bool {
+    veil.http.ascii_eq_ignore_case_str(name, "content-type")
+        || veil.http.ascii_eq_ignore_case_str(name, "content-length")
+        || veil.http.ascii_eq_ignore_case_str(name, "content-encoding")
+        || veil.http.ascii_eq_ignore_case_str(name, "content-language")
+        || veil.http.ascii_eq_ignore_case_str(name, "content-location")
+        || veil.http.ascii_eq_ignore_case_str(name, "transfer-encoding")
+}
+
+/// Computes the next hop of a 3xx redirect, rewriting methods per RFC 9110 and stripping cross-origin credentials and body headers.
+pub fn Context.plan_redirect(
+    _ctx: Context,
+    method: veil.http.Method,
+    from: veil.http.Url,
+    extra: veil.http.Headers,
+    body: [u8],
+    resp: veil.http.ResponseHead,
+) -> Option<(veil.http.Method, veil.http.Url, veil.http.Headers, Vec<u8>)> fails { veil.http.Error } {
+    let status = resp.status
+    let is_redir = status == 301u16
+        || status == 302u16
+        || status == 303u16
+        || status == 307u16
+        || status == 308u16
+    if !is_redir {
+        return .None
+    }
+    let .Some(loc) = resp.headers.get("location") else {
+        return .None
+    }
+    let target = from.resolve(loc)?
+
+    let rewrite_to_get = (status == 303u16 && method != .Head)
+        || ((status == 301u16 || status == 302u16) && method == .Post)
+    let next_method = if rewrite_to_get { veil.http.Method.Get } else { method }
+    let next_body: Vec<u8> = if rewrite_to_get { Vec.new() } else { body.to_vec() }
+
+    let cross_origin = !veil.http.Origin.eq(from.origin(), target.origin())
+    let next_headers = veil.http.Headers.with_capacity(extra.items.len())
+    for i in 0u64..extra.items.len() {
+        let item = extra.items[i]
+        if cross_origin && is_credential_header(item.name) {
+            continue
+        }
+        if rewrite_to_get && is_body_header(item.name) {
+            continue
+        }
+        next_headers.append(item.name, item.value)?
+    }
+
+    .Some((next_method, move target, move next_headers, move next_body))
+}
